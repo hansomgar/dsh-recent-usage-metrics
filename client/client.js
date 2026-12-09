@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
      * and a stale value here is exactly what the header tooltip exists to expose — so it has to
      * be visible in the file that actually ships.
      */
-    const VERSION = '0.8.3'
+    const VERSION = '0.8.4'
 
     const MAX_ROWS = 10
     /** Shipped Chat settings namespace and field the two native levels persist through. */
@@ -1744,7 +1744,22 @@ window.__ModuleLoader__.load({
      * hand it new readings through `replace`.
      */
     function createModel() {
-      let mode = readJson(MODE_KEY) === GEEK ? GEEK : null
+      /*
+       * Geek is the default, but only when there is no saved choice.
+       *
+       * readJson returns null both for "no value stored" and for the user's explicit null, so
+       * testing that alone would re-enable the mode after they turned it off. The raw lookup
+       * keeps the two cases apart: absent means a fresh install (on), stored null means an
+       * explicit opt-out (off).
+       */
+      let mode = null
+      try {
+        const stored = localStorage.getItem(MODE_KEY)
+        mode = stored === null || readJson(MODE_KEY) === GEEK ? GEEK : null
+      } catch {
+        // Storage being unavailable is no reason to hide the feature.
+        mode = GEEK
+      }
       /*
        * History is held in memory only, and replaced wholesale from the session's own
        * stats records. Two earlier designs were wrong:

@@ -705,7 +705,8 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   let tree = await runtime.render(row.component, rowProps)
   let selector = findAll(tree, byClass('dsh-rum-pref-selector'))[0]
   assert('row renders a selector button', selector !== undefined)
-  assert('selector shows the current shipped level', normalize(textOf(selector)) === '详细')
+  assert('a fresh install selects Geek by default', normalize(textOf(selector)) === '极客')
+  assert('the default does not write a choice into storage', store.has('dsh.recentUsageMetrics.mode.v1') === false)
 
   selector.props.onClick()
   tree = await runtime.render(row.component, rowProps)
@@ -716,13 +717,13 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     items.map((item) => normalize(textOf(item))).join('|') === '简洁|详细|极客',
   )
   assert(
-    'the menu marks the selected level',
-    items[1].props['aria-checked'] === true && items[2].props['aria-checked'] === false,
+    'the menu marks Geek as the default selected level',
+    items[1].props['aria-checked'] === false && items[2].props['aria-checked'] === true,
   )
 
   items[2].props.onClick()
   tree = await runtime.render(row.component, rowProps)
-  assert('choosing Geek sets the plugin flag', store.get('dsh.recentUsageMetrics.mode.v1') === '"geek"')
+  assert('reselecting the default leaves storage untouched', store.has('dsh.recentUsageMetrics.mode.v1') === false)
   assert('choosing Geek does not write the shipped schema', writes.length === 0)
   assert(
     'Geek is shown as the selected level',
@@ -830,7 +831,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     findAll(root, (el) => String(el.props.className ?? '').startsWith('dsh-rum-trigger'))[0]
 
   let statusTree = await runtime.render(status.component, statusProps)
-  assert('the entry renders nothing outside Geek mode', statusTree === null)
+  assert('the entry renders nothing after an explicit opt-out', statusTree === null)
 
   rowInject.setGeek('geek')
   statusTree = await runtime.render(status.component, statusProps)
@@ -4931,6 +4932,48 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       'the hint explains the missing figures',
       /lines\.push\(t\('rowCacheUnknown'\)\)/.test(source) &&
         (source.match(/rowCacheUnknown:/g) || []).length === 2,
+    )
+  }
+
+
+  /*
+   * The default applies only when no choice exists.
+   *
+   * A stored null is an explicit opt-out, not an empty preference. A fresh activation must tell
+   * those apart, or restarting after choosing Compact would silently turn Geek back on.
+   */
+  {
+    const modeWith = (stored) => {
+      const start = source.indexOf('function createModel()')
+      const stop = source.indexOf('\n    /**', start)
+      if (start < 0 || stop < 0) return undefined
+      const body = source.slice(start, stop).replace('function createModel()', 'return function createModel()')
+      const readJson = () => {
+        try {
+          return stored === null ? null : JSON.parse(stored)
+        } catch {
+          return null
+        }
+      }
+      try {
+        const model = new Function('readJson', 'MODE_KEY', 'GEEK', 'localStorage', body)(
+          readJson,
+          'dsh.recentUsageMetrics.mode.v1',
+          'geek',
+          { getItem: () => stored },
+        )
+        return model().getMode()
+      } catch {
+        return undefined
+      }
+    }
+    assert(
+      'a fresh activation defaults on only when storage is absent',
+      modeWith(null) === 'geek' && modeWith('"geek"') === 'geek',
+    )
+    assert(
+      'a stored opt-out survives a fresh activation',
+      modeWith('null') === null,
     )
   }
 
