@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
      * and a stale value here is exactly what the header tooltip exists to expose — so it has to
      * be visible in the file that actually ships.
      */
-    const VERSION = '0.8.2'
+    const VERSION = '0.8.3'
 
     const MAX_ROWS = 10
     /** Shipped Chat settings namespace and field the two native levels persist through. */
@@ -136,6 +136,7 @@ window.__ModuleLoader__.load({
       /* The row-number hint: only a highlighted row carries one, and it says why in numbers. */
       rowSwitched: '该行切换模型至：{model}',
       rowLowCache: '缓存命中 {rate}，低于 {threshold}%',
+      rowCacheUnknown: '上游未返回缓存命中信息（输出 Token 列已标出）',
       rowConfigChanged: '该行请求配置变更（工具集 {from}→{to}）',
       rowConfigChangedUnknown: '该行请求配置变更，缓存前缀失效',
       /* A running tool call, shared by the marker and the total column. */
@@ -232,6 +233,7 @@ window.__ModuleLoader__.load({
       hintColour: 'A yellow row means a low cache hit; a blue row means this step switched models',
       rowSwitched: 'This row switched to {model}',
       rowLowCache: 'Cache hit {rate}, below {threshold}%',
+      rowCacheUnknown: 'The upstream reported no cache figures (the token cell is flagged)',
       rowConfigChanged: 'Request configuration changed on this row (tools {from}→{to})',
       rowConfigChangedUnknown: 'Request configuration changed on this row; the cached prefix was lost',
       toolRunningHint: 'Calling {name} · {elapsed} s elapsed',
@@ -689,6 +691,18 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary));
   box-shadow: inset 2px 0 0 var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary));
 }
+/*
+ * No cache figures reported by the upstream at all.
+ *
+ * This is not a cold cache: nothing was measured, so nothing can be judged against the
+ * threshold. Colouring the whole row would claim a verdict the data does not support, so only
+ * the token cell carries the warning — it is the figure that came back odd, and the reader can
+ * hover it for the explanation.
+ */
+.dsh-rum-col[data-cache-unknown="true"] {
+  color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label));
+}
+
 .dsh-rum-item[data-lowcache="true"] {
   color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label));
   box-shadow: inset 2px 0 0 var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label));
@@ -1972,7 +1986,21 @@ window.__ModuleLoader__.load({
      * A compaction is excluded: it already announces itself in the speed column, and its cache
      * figure describes replaying the conversation rather than serving a request.
      */
-    function isLowCacheHit(row) {
+    /**
+ * Whether the upstream declined to report a cache rate for this row.
+ *
+ * `cacheHit: null` is neither "0% hit" nor "not yet known": it means the provider returned no
+ * cache accounting at all — trae does this. A figure that never arrived cannot be judged
+ * against the threshold, so it is reported separately instead of as a cold cache.
+ */
+function isCacheUnknown(row) {
+  if (row.compaction === true) return false
+  if (row.cacheHit !== null && row.cacheHit !== undefined) return false
+  /* A step still in flight has not been told yet; only a settled row is silent. */
+  return row.estimated !== true
+}
+
+function isLowCacheHit(row) {
       if (row.compaction === true) return false
       const rate = numberOrNull(row.cacheHit)
       if (rate === null) return false
@@ -2301,6 +2329,9 @@ function pillHint(live, base, t, now) {
       }
       if (row.switched === true) {
         lines.push(t('rowSwitched', { model: modelHintText(row, t) }))
+      }
+      if (isCacheUnknown(row)) {
+        lines.push(t('rowCacheUnknown'))
       }
       if (isLowCacheHit(row)) {
         if (row.configChanged === true) {
@@ -4773,6 +4804,12 @@ function pillHint(live, base, t, now) {
                         h(
                           'span',
                           {
+                            /*
+                             * When the upstream reports no cache figures, this is the cell that says why the row is
+                             * worth a second look — alone, because the rest of the row is ordinary and colouring all
+                             * of it would overstate what happened.
+                             */
+                            'data-cache-unknown': isCacheUnknown(entry.row) ? 'true' : undefined,
                             className: 'dsh-rum-col',
                             role: 'cell',
                             onMouseEnter: (event) => hint.enter(`row:${entry.key}:tokens`, event),

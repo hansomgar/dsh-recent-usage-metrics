@@ -3860,10 +3860,17 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
           .slice(start, end)
           .replace('function rowHintLines(row, t)', 'return function (row, t)')
         try {
-          return new Function('numberOrNull', 'isLowCacheHit', 'modelHintText', 'LOW_CACHE_HIT', bodyText)(
+          return new Function(
+            'numberOrNull', 'isLowCacheHit', 'isCacheUnknown', 'modelHintText', 'LOW_CACHE_HIT', bodyText,
+          )(
             (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null),
             (candidate) =>
               typeof candidate.cacheHit === 'number' && candidate.cacheHit < 0.9,
+            /* Mirrors the real predicate: settled, non-compaction, and no figure at all. */
+            (candidate) =>
+              candidate.compaction !== true &&
+              (candidate.cacheHit === null || candidate.cacheHit === undefined) &&
+              candidate.estimated !== true,
             () => 'stub-model',
             0.9,
           )
@@ -4632,10 +4639,11 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
         let fn
         try {
           fn = new Function(
-            'numberOrNull', 'modelHintText', 'isLowCacheHit', 'LOW_CACHE_HIT', lifted,
+            'numberOrNull', 'modelHintText', 'isLowCacheHit', 'isCacheUnknown', 'LOW_CACHE_HIT', lifted,
           )(
             (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null),
             () => 'model',
+            () => false,
             () => false,
             0.9,
           )
@@ -4875,6 +4883,57 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
         /var\(--dsh-rum-col-clock, 56px\)/.test(css),
     )
   }
+
+  /*
+   * A row whose cache figures never arrived.
+   *
+   * cacheHit: null is not a cold cache — nothing was measured, so nothing can be judged against
+   * the threshold. Colouring the whole row would claim a verdict the data does not support; the
+   * token cell alone carries the warning, and its hint says why.
+   */
+  {
+    const predicate = (() => {
+      const start = source.indexOf('function isCacheUnknown(')
+      const stop = source.indexOf('\n    /**', start)
+      if (start < 0 || stop < 0) return null
+      const body = source
+        .slice(start, stop)
+        .replace('function isCacheUnknown(row)', 'return function (row)')
+      try {
+        return new Function(body)()
+      } catch {
+        return null
+      }
+    })()
+    const css = styleEls[0].textContent
+
+    assert(
+      'a settled row with no cache figure is flagged, not treated as cold',
+      predicate !== null &&
+        predicate({ cacheHit: null, compaction: false }) === true &&
+        predicate({ cacheHit: 0.1, compaction: false }) === false &&
+        predicate({ cacheHit: 0, compaction: false }) === false &&
+        predicate({ cacheHit: null, estimated: true }) === false &&
+        predicate({ cacheHit: null, compaction: true }) === false,
+    )
+    assert(
+      'the flag reaches only the token cell, never the row',
+      /'data-cache-unknown': isCacheUnknown\(entry\.row\) \? 'true' : undefined/.test(source) &&
+        !/dsh-rum-item'[^\n]*data-cache-unknown/.test(source),
+    )
+    assert(
+      'only that cell takes the warn colour',
+      /\.dsh-rum-col\[data-cache-unknown="true"\]\s*\{[^}]*color:\s*var\(--dsw-alias-state-warn-primary/.test(
+        css,
+      ) && !/\.dsh-rum-item\[data-cache-unknown/.test(css),
+    )
+    assert(
+      'the hint explains the missing figures',
+      /lines\.push\(t\('rowCacheUnknown'\)\)/.test(source) &&
+        (source.match(/rowCacheUnknown:/g) || []).length === 2,
+    )
+  }
+
 
   /* Disposal                                                          */
   /* ---------------------------------------------------------------- */
