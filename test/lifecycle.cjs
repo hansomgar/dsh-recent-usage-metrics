@@ -458,7 +458,7 @@ assert(
 assert('seven effects registered', effects.length === 7)
 assert(
   'waits on both slots it contributes to',
-  injected.join(',') === 'settings.general.item,conversation.composer.dock',
+  injected.join(',') === 'settings.general.group.display.item,conversation.composer.dock',
 )
 assert(
   'waits for configForms instead of probing it once at apply time',
@@ -627,14 +627,22 @@ assert(
   })(),
 )
 
-const row = registrations.get('settings.general.item')
+const row = registrations.get('settings.general.group.display.item')
 const status = registrations.get('conversation.composer.dock')
 
 assert('registers the settings row', row !== undefined)
 assert('registers the composer status entry', status !== undefined)
 assert(
-  'the row replaces the shipped performance-usage cell',
-  row.options.id === 'performance-usage' && row.options.order === 30 && row.options.priority === -1,
+  'the row replaces the shipped performance-usage cell in the display group',
+  row.options.name === 'settings.general.group.display.item' &&
+    row.options.id === 'performance-usage' &&
+    row.options.order === 30 &&
+    row.options.priority === -1,
+)
+assert(
+  'the legacy flat settings cell is left to the host',
+  /* Registering there as well would draw a second row above the group on current hosts. */
+  registrations.has('settings.general.item') === false,
 )
 assert(
   'the status entry sorts before the shipped pills',

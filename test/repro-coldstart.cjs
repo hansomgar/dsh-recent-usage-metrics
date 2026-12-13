@@ -170,7 +170,7 @@ exported.apply(ctx)
 
 check('namespace registered at apply time', dicts.has('dsh-recent-usage-metrics'), [...dicts.keys()].join(','))
 
-const row = registrations.get('settings.general.item')
+const row = registrations.get('settings.general.group.display.item')
 const dock = registrations.get('conversation.composer.dock')
 check('both slots registered', row !== undefined && dock !== undefined)
 

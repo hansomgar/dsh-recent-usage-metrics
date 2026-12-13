@@ -3,11 +3,13 @@
  *
  * Two contributions, both fed by data the Chat layer already maintains:
  *
- * 1. `settings.general.item` — the shipped "Performance & usage" row, re-registered
- *    into its own cell with `priority: -1` so this renderer wins over the shipped
- *    `priority: 0` one, and with the shipped `order: 30` so it keeps its place in
- *    the General page (the outlet sorts by `order`; only the cell election reads
- *    `priority`). It offers the third level, Geek. The shipped Chat schema accepts
+ * 1. `settings.general.group.display.item` — the shipped "Performance & usage" row,
+ *    re-registered into its own cell with `priority: -1` so this renderer wins over
+ *    the shipped `priority: 0` one, and with the shipped `order: 30` so it keeps its
+ *    place inside the display group (the outlet sorts by `order`; only the cell
+ *    election reads `priority`). The host moved that row out of the flat
+ *    `settings.general.item` list into this group, so the old cell is left alone.
+ *    It offers the third level, Geek. The shipped Chat schema accepts
  *    only `compact` / `detailed`, so Geek is this plugin's own durable flag while
  *    the two shipped levels keep writing through `ctx.configForms` exactly as the
  *    native row does.
@@ -58,7 +60,7 @@ window.__ModuleLoader__.load({
      * and a stale value here is exactly what the header tooltip exists to expose — so it has to
      * be visible in the file that actually ships.
      */
-    const VERSION = '0.8.4'
+    const VERSION = '0.8.5'
 
     const MAX_ROWS = 10
     /** Shipped Chat settings namespace and field the two native levels persist through. */
@@ -68,6 +70,13 @@ window.__ModuleLoader__.load({
     const GEEK = 'geek'
     /** The shipped row cell this plugin replaces. */
     const NATIVE_ROW_ID = 'performance-usage'
+    /*
+     * Where the shipped row lives now. The host moved it out of the flat `settings.general.item`
+     * list into the display group ("会话偏好"), so shadowing the old cell would leave the native
+     * row untouched and add a second one above it. Same id, same order, lower priority: the
+     * group's own cell is the one that gets replaced.
+     */
+    const SETTINGS_ROW_SLOT = 'settings.general.group.display.item'
     /**
      * Key holding the locale dictionaries' disposer on `globalThis`.
      *
@@ -4958,10 +4967,10 @@ function pillHint(live, base, t, now) {
       /* The replacement row: same cell id and order, lower priority so it wins. */
       ctx.effect(
         () =>
-          ctx.slots.inject('settings.general.item', () =>
+          ctx.slots.inject(SETTINGS_ROW_SLOT, () =>
             ctx.slots.register(
               {
-                name: 'settings.general.item',
+                name: SETTINGS_ROW_SLOT,
                 id: NATIVE_ROW_ID,
                 order: 30,
                 priority: -1,
