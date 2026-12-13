@@ -60,7 +60,7 @@ window.__ModuleLoader__.load({
      * and a stale value here is exactly what the header tooltip exists to expose — so it has to
      * be visible in the file that actually ships.
      */
-    const VERSION = '0.8.5'
+    const VERSION = '0.8.6'
 
     const MAX_ROWS = 10
     /** Shipped Chat settings namespace and field the two native levels persist through. */
@@ -720,6 +720,15 @@ window.__ModuleLoader__.load({
 .dsh-rum-item[data-switched="true"][data-lowcache="true"] {
   color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label));
   box-shadow: inset 2px 0 0 var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary));
+}
+/*
+ * A switched row tints every cell blue, and that row-wide inherit outranks the token cell's
+ * own unknown-cache rule — so on a blue row the missing-cache warning was invisible. The
+ * warning is a fact about one figure, not about the row, so inside that cell it outranks the
+ * row tint: four class-level selectors against the inherit rule's three.
+ */
+.dsh-rum-item[data-switched="true"] .dsh-rum-col[data-cache-unknown="true"] {
+  color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label));
 }
 /*
  * The streaming marker: the same bolt the status pill pulses, sized for the index column.

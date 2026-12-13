@@ -4923,7 +4923,9 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
         predicate({ cacheHit: 0.1, compaction: false }) === false &&
         predicate({ cacheHit: 0, compaction: false }) === false &&
         predicate({ cacheHit: null, estimated: true }) === false &&
-        predicate({ cacheHit: null, compaction: true }) === false,
+        predicate({ cacheHit: null, compaction: true }) === false &&
+        /* A model switch does not make the missing figure known. */
+        predicate({ cacheHit: null, switched: true, compaction: false }) === true,
     )
     assert(
       'the flag reaches only the token cell, never the row',
@@ -4940,6 +4942,25 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       'the hint explains the missing figures',
       /lines\.push\(t\('rowCacheUnknown'\)\)/.test(source) &&
         (source.match(/rowCacheUnknown:/g) || []).length === 2,
+    )
+    assert(
+      'on a switched row the token cell keeps its warn colour',
+      /*
+       * The row-wide blue inherit (three class-level selectors) outranks the plain cell rule
+       * (two), so without a four-selector override the warning disappears exactly on the rows
+       * the user reads most carefully. The override must also come after the inherit rule.
+       */
+      (() => {
+        const override = '.dsh-rum-item[data-switched="true"] .dsh-rum-col[data-cache-unknown="true"]'
+        const at = css.indexOf(override)
+        const inherit = css.indexOf('.dsh-rum-item[data-switched="true"] .dsh-rum-col,')
+        return (
+          at > 0 &&
+          inherit > 0 &&
+          at > inherit &&
+          new RegExp(override.replace(/[.[\]"]/g, '\\$&') + '\\s*\\{[^}]*color:\\s*var\\(--dsw-alias-state-warn-primary').test(css)
+        )
+      })(),
     )
   }
 
