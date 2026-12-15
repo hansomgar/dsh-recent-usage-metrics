@@ -60,7 +60,7 @@ window.__ModuleLoader__.load({
      * and a stale value here is exactly what the header tooltip exists to expose — so it has to
      * be visible in the file that actually ships.
      */
-    const VERSION = '0.8.6'
+    const VERSION = '0.8.7'
 
     const MAX_ROWS = 10
     /** Shipped Chat settings namespace and field the two native levels persist through. */
@@ -109,6 +109,8 @@ window.__ModuleLoader__.load({
       drawerEmpty: '还没有完成的请求。发一条消息后，它的指标会出现在这里。',
       drawerLive: '生成中',
       drawerTools: '调用工具中',
+      /* Whole seconds since the earliest still-open call; the header counts while tools run. */
+      drawerToolsElapsed: '调用工具中 {seconds}s',
       drawerCompacting: '上下文压缩中',
       drawerCompacted: '上下文压缩完成',
       interrupted: '中断',
@@ -210,6 +212,7 @@ window.__ModuleLoader__.load({
       drawerEmpty: 'No completed requests yet. Send a message and its metrics appear here.',
       drawerLive: 'Streaming',
       drawerTools: 'Calling tools',
+      drawerToolsElapsed: 'Calling tools {seconds}s',
       drawerCompacting: 'Compacting context',
       drawerCompacted: 'Context compacted',
       interrupted: 'Interrupted',
@@ -2190,6 +2193,26 @@ function isLowCacheHit(row) {
         name: run.name === null ? t('toolRunningUnnamed') : run.name,
         elapsed: (elapsed / 1000).toFixed(1),
       })
+    }
+
+    /**
+     * The drawer header while tools run: the wording plus how long the run has lasted.
+     *
+     * The span is whole seconds, measured from the EARLIEST open call — the same origin the
+     * marker's hint counts from, so the two figures can never disagree. It reads the clock on
+     * each render rather than a value captured when the phase began; the live reading already
+     * re-renders the drawer every 150 ms while a step is in flight, so this number follows
+     * without a timer of its own.
+     *
+     * Before the first call is visible there is no start to count from, and the wording stands
+     * alone rather than showing "0 s" for something that may have been running all along.
+     */
+    function toolsHeaderText(live, t, now) {
+      const run = live?.toolRun
+      const since = run === null || run === undefined ? null : numberOrNull(run.since)
+      if (since === null) return t('drawerTools')
+      const elapsed = Math.max(0, now - since)
+      return t('drawerToolsElapsed', { seconds: Math.floor(elapsed / 1000) })
     }
 
     /**
@@ -4483,7 +4506,7 @@ function pillHint(live, base, t, now) {
                   live === null
                       ? t('drawerCount', { count: derivedRows.length })
                       : live.phase === 'tools'
-                        ? t('drawerTools')
+                        ? toolsHeaderText(live, t, Date.now())
                         : t('drawerLive'),
                 ),
               ),

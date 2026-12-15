@@ -1949,6 +1949,32 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
           return head !== undefined && normalize(textOf(head)) === '调用工具中'
         })(),
       )
+      /*
+       * The header counts while the tools run: whole seconds from the earliest open call,
+       * re-read on each render, so the figure moves instead of freezing at the phase change.
+       */
+      const runningStep = statsSnapshot.turns[0].steps[statsSnapshot.turns[0].steps.length - 1]
+      runningStep.calls = [{ seq: 1, name: 'bash', startedAt: Date.now() - 3_000, endedAt: null }]
+      const withClock = await runtime.render(status.component, toolsProps)
+      const clockHead = findAll(withClock, (el) =>
+        String(el.props.className ?? '').includes('dsh-rum-head-count'),
+      )[0]
+      const clockTextOf = (tree, name) =>
+        findAll(tree, (el) => String(el.props.className ?? '').includes('dsh-rum-head-count'))[0]
+      const firstClock = clockHead === undefined ? '' : normalize(textOf(clockHead))
+      const firstMatch = /^调用工具中 (\d+)s$/.exec(firstClock)
+      assert(
+        'the header adds the running span once a call is open',
+        firstMatch !== null && Number(firstMatch[1]) >= 2 && Number(firstMatch[1]) <= 4,
+      )
+      runningStep.calls[0].startedAt = Date.now() - 7_000
+      const laterTree = await runtime.render(status.component, toolsProps)
+      const laterHead = clockTextOf(laterTree)
+      const laterMatch = /^调用工具中 (\d+)s$/.exec(laterHead === undefined ? '' : normalize(textOf(laterHead)))
+      assert(
+        'that span is re-read, not frozen at the phase change',
+        laterMatch !== null && Number(laterMatch[1]) >= 6 && Number(laterMatch[1]) <= 8,
+      )
     }
 
 
