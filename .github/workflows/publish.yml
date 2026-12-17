@@ -1,6 +1,7 @@
 name: Publish
 
-# Publishes the plugin to npm when a version tag is pushed.
+# Publishes the plugin to npm when a version tag is pushed, then publishes a GitHub Release
+# whose body is that version's CHANGELOG section.
 #
 # Authentication is OIDC trusted publishing: this workflow proves its identity to npm through
 # the `id-token` permission, so no npm token is stored anywhere. The trusted publisher on the
@@ -17,7 +18,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write # create or update the GitHub Release
   id-token: write # required for OIDC trusted publishing
 
 jobs:
@@ -56,3 +57,20 @@ jobs:
 
       - name: Publish
         run: npm publish --provenance --access public
+
+      - name: Build the release notes from CHANGELOG.md
+        # Runs only for a tag: a manual dispatch has no release to attach notes to.
+        if: github.ref_type == 'tag'
+        run: node scripts/release-notes.mjs "${GITHUB_REF_NAME#v}" release-notes.md
+
+      - name: Publish the GitHub Release
+        # Re-running a failed release updates the existing entry instead of failing on a duplicate.
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file release-notes.md --verify-tag
+          fi
