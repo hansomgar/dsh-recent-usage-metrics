@@ -4419,6 +4419,232 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   }
 
   /*
+   * Two things the compaction reading got wrong once the host started shipping `/compact`:
+   *
+   * 1. The visible span used the component's 30 s ticker, so it froze while the tooltip — which
+   *    reads the clock per render — kept moving. It has to follow the wall clock.
+   * 2. A manual `/compact` runs outside a turn, so its `compaction/start` carries `turn: null`
+   *    and the statistics fold drops it. The Trajectory domain keeps it; the plugin must read
+   *    that copy or the whole transaction is invisible.
+   */
+  {
+    console.log('\n--- live compaction clock and manual /compact ---')
+    sessionRunningStub = false
+    statsSnapshot = { turns: [] }
+    statsSteps.length = 0
+
+    const baseProps = {
+      ...statusInject,
+      useChat: (sel) =>
+        sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+      useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
+      useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
+      useSession: (sel) => sel({ running: false }),
+      statsSource: () => ({ getSnapshot: () => statsSnapshot, subscribe: () => () => {} }),
+      t,
+    }
+    const spanOf = (tree) => {
+      const cell = findAll(tree, (el) =>
+        String(el.props.className ?? '').includes('dsh-rum-compact-span'),
+      )[0]
+      return cell === undefined ? NaN : Number.parseFloat(normalize(textOf(cell)))
+    }
+    const liveTotalOf = (tree) => {
+      const row = findAll(tree, (el) =>
+        String(el.props.className ?? '').includes('dsh-rum-live-row'),
+      )[0]
+      if (row === undefined) return NaN
+      const cells = findAll(row, (el) => String(el.props.className ?? '').includes('dsh-rum-col'))
+      // index, clock, first token, speed, tokens, total, amortised.
+      return cells.length === 7 ? Number.parseFloat(normalize(textOf(cells[5]))) : NaN
+    }
+
+    /* 1. The pill and the live row read the clock on each render, not the 30 s ticker. */
+    addCompaction(30, {
+      compactionId: 'cmp-live-clock',
+      startTime: Date.now() - 3_000,
+      endTime: null,
+      wall: null,
+      running: true,
+      output: null,
+      context: null,
+      cacheRead: null,
+      cacheHit: null,
+      provider: null,
+      model: null,
+      shadowedTokens: null,
+    })
+    const clockProps = { ...baseProps, useTrajectory: () => ({ eventNodes: [], requests: [] }) }
+    /* Open the drawer: the live row only exists inside it. */
+    const clockSeed = await runtime.render(status.component, clockProps)
+    findAll(clockSeed, (el) => String(el.props.className ?? '').includes('dsh-rum-trigger'))[0]
+      ?.props.onClick({ stopPropagation() {}, preventDefault() {} })
+    const clockFirst = await runtime.render(status.component, clockProps)
+    const pillFirst = spanOf(clockFirst)
+    const rowFirst = liveTotalOf(clockFirst)
+    await wait(1_200)
+    const clockSecond = await runtime.render(status.component, clockProps)
+    const pillSecond = spanOf(clockSecond)
+    const rowSecond = liveTotalOf(clockSecond)
+    assert(
+      'the pill span follows the wall clock while a compaction runs',
+      Number.isFinite(pillFirst) &&
+        Number.isFinite(pillSecond) &&
+        pillSecond >= pillFirst + 0.8 &&
+        pillFirst >= 2 &&
+        pillFirst <= 5,
+      `${pillFirst} -> ${pillSecond}`,
+    )
+    assert(
+      'the live drawer row follows the wall clock too',
+      Number.isFinite(rowFirst) &&
+        Number.isFinite(rowSecond) &&
+        rowSecond >= rowFirst + 0.8 &&
+        rowFirst >= 2 &&
+        rowFirst <= 5,
+      `${rowFirst} -> ${rowSecond}`,
+    )
+
+    /*
+     * An automatic compaction is already in the statistics fold. The Trajectory node for the
+     * same transaction must be ignored, or the drawer lists the compaction twice and the live
+     * row starts tracking a second copy of it.
+     */
+    statsSnapshot = { turns: [] }
+    statsSteps.length = 0
+    addCompaction(40, {
+      compactionId: 'cmp-auto',
+      startTime: Date.now() - 1_000,
+      endTime: null,
+      wall: null,
+      running: true,
+      output: null,
+      context: null,
+      cacheRead: null,
+      cacheHit: null,
+      provider: null,
+      model: null,
+      shadowedTokens: null,
+    })
+    const autoTree = await runtime.render(status.component, {
+      ...baseProps,
+      useTrajectory: () => ({
+        eventNodes: [
+          {
+            kind: 'compaction',
+            seq: 901,
+            request: {
+              purpose: 'compaction',
+              startSeq: 901,
+              turn: 40,
+              startedAt: Date.now() - 900,
+              completedAt: null,
+              status: 'running',
+              providerMetadata: { provider: 'buddy', model: 'auto-summariser' },
+            },
+          },
+        ],
+        requests: [],
+      }),
+    })
+    assert(
+      'a turn-bound compaction from the trajectory does not shadow the statistics one',
+      liveOf(autoTree)?.compaction?.compactionId === 'cmp-auto',
+      String(liveOf(autoTree)?.compaction?.compactionId),
+    )
+    assert(
+      'that automatic compaction is listed once, from the statistics fold',
+      modelRows().filter((row) => row.compaction === true).length === 0,
+    )
+
+    /* 2. A running manual /compact, seen only through the Trajectory nodes. */
+    statsSnapshot = { turns: [] }
+    statsSteps.length = 0
+    const manualStart = Date.now() - 2_000
+    const manualTrajectory = {
+      eventNodes: [
+        {
+          kind: 'compaction',
+          seq: 900,
+          request: {
+            purpose: 'compaction',
+            startSeq: 900,
+            turn: null,
+            startedAt: manualStart,
+            completedAt: null,
+            status: 'running',
+            providerMetadata: { provider: 'buddy', model: 'manual-summariser' },
+          },
+        },
+      ],
+      requests: [],
+    }
+    const manualProps = { ...baseProps, useTrajectory: () => manualTrajectory }
+    const manualTree = await runtime.render(status.component, manualProps)
+    const manualLive = liveOf(manualTree)
+    assert(
+      'a /compact started outside a turn is detected as a compaction',
+      manualLive?.phase === 'compacting' && manualLive.compaction?.running === true,
+    )
+    assert(
+      'that manual compaction names its own model and id',
+      manualLive?.compaction?.compactionId === 'manual-900' &&
+        manualLive.compaction.model === 'manual-summariser',
+    )
+    assert(
+      'its span counts from the command start',
+      typeof manualLive?.compaction?.totalMs === 'number' &&
+        manualLive.compaction.totalMs >= 1_500,
+      String(manualLive?.compaction?.totalMs),
+    )
+    assert(
+      'the running manual compaction is not repeated as a numbered row',
+      modelRows().every((row) => row.compaction !== true),
+    )
+
+    /* 3. Once it lands, the manual compaction becomes history like any other row. */
+    const finishedTrajectory = {
+      eventNodes: [
+        {
+          kind: 'compaction',
+          seq: 900,
+          request: {
+            purpose: 'compaction',
+            startSeq: 900,
+            turn: null,
+            startedAt: manualStart,
+            completedAt: manualStart + 4_000,
+            status: 'complete',
+            providerMetadata: { provider: 'buddy', model: 'manual-summariser' },
+            usage: { inputTokens: 1_000, cacheReadTokens: 900, outputTokens: 1_200 },
+          },
+        },
+      ],
+      requests: [],
+    }
+    const finishedTree = await runtime.render(status.component, {
+      ...baseProps,
+      useTrajectory: () => finishedTrajectory,
+    })
+    const finishedRow = modelRows().find((row) => row.compaction === true)
+    assert(
+      'a finished /compact becomes a drawer row with its wall span',
+      finishedRow !== undefined && finishedRow.totalMs === 4_000 && finishedRow.running === false,
+      JSON.stringify(finishedRow && { totalMs: finishedRow.totalMs, running: finishedRow.running }),
+    )
+    assert(
+      'that row carries its tokens and amortised rate',
+      finishedRow !== undefined &&
+        finishedRow.tokens === 1_200 &&
+        Math.round(finishedRow.amortized) === 300,
+    )
+    assert(
+      'the finished manual compaction keeps the compacted phase',
+      liveOf(finishedTree)?.phase === 'compacted',
+    )
+  }
+
+  /*
    * The row-number cell carries a hint, and its target has to be large enough to hit.
    *
    * The column is 18px wide — small for a pointer that must land on a digit to read a sentence

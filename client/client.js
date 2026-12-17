@@ -60,7 +60,7 @@ window.__ModuleLoader__.load({
      * and a stale value here is exactly what the header tooltip exists to expose — so it has to
      * be visible in the file that actually ships.
      */
-    const VERSION = '0.8.8'
+    const VERSION = '0.8.9'
 
     const MAX_ROWS = 10
     /** Shipped Chat settings namespace and field the two native levels persist through. */
@@ -1483,6 +1483,66 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Manual compactions, read from the Trajectory domain.
+     *
+     * `/compact` runs BETWEEN turns: its `compaction/start` carries `turn: null`, and the
+     * statistics fold groups compactions by turn, so a manual one is dropped before it ever
+     * reaches `turn.compactions[]`. The Trajectory domain keeps it anyway, as a `compaction`
+     * node whose request has `startedAt`, `completedAt`, `status`, the summarising model and
+     * the usage — everything a row needs.
+     *
+     * Only turn-less compactions are returned: a compaction with a turn is already in the
+     * statistics fold, and including both copies would list it twice.
+     */
+    function compactionsFromTrajectory(trajectorySnapshot) {
+      const nodes = trajectorySnapshot?.eventNodes
+      if (!Array.isArray(nodes)) return []
+      const rows = []
+      for (const node of nodes) {
+        if (node === null || typeof node !== 'object') continue
+        if (node.kind !== 'compaction') continue
+        const request = node.request
+        if (request === null || typeof request !== 'object') continue
+        if (request.purpose !== 'compaction') continue
+        if (numberOrNull(request.turn) !== null) continue
+        const startMs = numberOrNull(request.startedAt)
+        if (startMs === null) continue
+        const endMs = numberOrNull(request.completedAt)
+        const running = request.status === 'running' || endMs === null
+        const usage = request.usage ?? null
+        const context =
+          usage === null
+            ? null
+            : (numberOrNull(usage.inputTokens) ?? 0) +
+              (numberOrNull(usage.cacheReadTokens) ?? 0) +
+              (numberOrNull(usage.cacheWriteTokens) ?? 0)
+        const cacheRead = usage === null ? null : numberOrNull(usage.cacheReadTokens)
+        const meta = request.providerMetadata ?? request.requestConfig ?? null
+        rows.push(
+          readingOfCompaction({
+            compactionId: `manual-${request.startSeq}`,
+            turn: null,
+            startTime: startMs,
+            endTime: endMs,
+            wall: endMs === null ? null : Math.max(0, endMs - startMs),
+            running,
+            context,
+            output: usage === null ? null : numberOrNull(usage.outputTokens),
+            cacheRead,
+            cacheHit:
+              context !== null && context > 0 && cacheRead !== null
+                ? Math.min(1, cacheRead / context)
+                : null,
+            provider: meta === null ? null : meta.provider,
+            model: meta === null ? null : meta.model,
+            shadowedTokens: null,
+          }),
+        )
+      }
+      return rows
+    }
+
+    /**
      * Which model answered each step, keyed `turn:step`.
      *
      * Read from the Trajectory domain's assistant nodes, which carry `providerMetadata` copied
@@ -1699,7 +1759,7 @@ window.__ModuleLoader__.load({
      * *after* selection: capping here at ten and then dropping the live step left the drawer
      * showing nine rows for as long as a request was streaming.
      */
-    function historyFromStats(statsSnapshot, models) {
+    function historyFromStats(statsSnapshot, models, manualCompactions) {
       const steps = statsSteps(statsSnapshot)
       /*
        * `models` carries the per-step attribution worked out from the trajectory nodes and the
@@ -1731,6 +1791,13 @@ window.__ModuleLoader__.load({
       }
       // Compactions are not steps, so they are collected separately and then ordered together.
       for (const row of compactionsFromStats(statsSnapshot)) rows.push(row)
+      /*
+       * Manual compactions come from the Trajectory domain, because the statistics fold drops
+       * the turn-less ones. They are already rows, so they join the same ordering below.
+       */
+      if (Array.isArray(manualCompactions)) {
+        for (const row of manualCompactions) rows.push(row)
+      }
       /*
        * Newest first, by start time. The two streams interleave in real time — a turn can run
        * several steps, compact, then run more — so ordering them by the moment each began is
@@ -3028,6 +3095,7 @@ function pillHint(live, base, t, now) {
       sessionRunning,
       sessionStats,
       models,
+      manualCompactions,
     ) {
       const partial = useChat((snapshot) => snapshot.legacy.partial)
       const nodes = useChat((snapshot) => snapshot.legacy.nodes)
@@ -3102,7 +3170,22 @@ function pillHint(live, base, t, now) {
        * froze on the previous figures for the whole summarization, which is exactly the
        * "I cannot tell what it is doing" complaint.
        */
-      const compactionNow = compactionsOf(sessionStats)
+      /*
+       * The newest compaction of either origin. Automatic ones live in the statistics fold;
+       * manual `/compact` ones have no turn there and come from the Trajectory nodes. Taking
+       * the later of the two by start time keeps one "current compaction" without caring which
+       * domain reported it.
+       */
+      const newestCompaction = (() => {
+        const fromStats = compactionsOf(sessionStats)
+        const manual = Array.isArray(manualCompactions) ? manualCompactions : []
+        let newest = fromStats
+        for (const row of manual) {
+          if (newest === null || (row.at ?? 0) > (newest.at ?? 0)) newest = row
+        }
+        return newest
+      })()
+      const compactionNow = newestCompaction
       const liveCompaction = compactionNow?.running === true ? compactionNow : null
       /*
        * A compaction that finished and has not yet been followed by a new request.
@@ -3877,6 +3960,15 @@ function pillHint(live, base, t, now) {
         () => modelIndexFromTrajectory(trajectory),
         [trajectory],
       )
+      /*
+       * Manual `/compact` transactions, which the statistics fold drops because they carry no
+       * turn. Computed once and shared by the live reading and the history so the running
+       * compaction and its settled row are the same record.
+       */
+      const manualCompactions = useMemo(
+        () => compactionsFromTrajectory(trajectory),
+        [trajectory],
+      )
       const live = useLiveReading(
         useChat,
         geek,
@@ -3886,6 +3978,7 @@ function pillHint(live, base, t, now) {
         sessionRunning,
         sessionStats,
         models,
+        manualCompactions,
       )
 
       const triggerRef = useRef(null)
@@ -3931,8 +4024,8 @@ function pillHint(live, base, t, now) {
         () =>
           sessionStats === undefined
             ? undefined
-            : historyFromStats(sessionStats, models),
-        [sessionStats, models],
+            : historyFromStats(sessionStats, models, manualCompactions),
+        [sessionStats, models, manualCompactions],
       )
       /*
        * Fallback for a composition without the statistics target: derive rows from the Chat
@@ -4228,6 +4321,16 @@ function pillHint(live, base, t, now) {
       const compaction = live?.compaction ?? null
       const compactingPhase = live?.phase === 'compacting' || live?.phase === 'compacted'
       /*
+       * A compaction counts against the wall clock, not against this component's 30 s ticker.
+       *
+       * The ticker exists for relative wording ("3 minutes ago"); reusing it here made the
+       * status pill and the live drawer row freeze on whatever span the last tick produced,
+       * while the tooltip — which reads Date.now() — kept moving. The live reading already
+       * re-renders this component every 150 ms while a compaction runs, so reading the clock
+       * per render is enough and needs no timer of its own.
+       */
+      const compactionNow = compaction === null ? now : Date.now()
+      /*
        * One hover hint serves the whole drawer: only one can be open at a time, and sharing the
        * timer is what stops a hint from a previous row lingering while the pointer moves on.
        */
@@ -4239,7 +4342,7 @@ function pillHint(live, base, t, now) {
       const compactionLabel =
         compaction === null
           ? statusLabel
-          : `${t('statusAria')} · ${compactionSentence(compaction, live.phase, now, t)}`
+          : `${t('statusAria')} · ${compactionSentence(compaction, live.phase, compactionNow, t)}`
 
       /*
        * Resolve the hint's content from the anchor it is hovering.
@@ -4404,7 +4507,7 @@ function pillHint(live, base, t, now) {
                 h('span', { className: 'dsh-rum-num' }, clockText(current?.at)),
               ),
           compactingPhase && compaction !== null
-            ? h(CompactionReading, { compaction, phase: live.phase, now, t })
+            ? h(CompactionReading, { compaction, phase: live.phase, now: compactionNow, t })
             : h(
             'span',
             { className: 'dsh-rum-parts', ref: partsRef },
@@ -4739,7 +4842,7 @@ function pillHint(live, base, t, now) {
                             },
                             secondsText(
                               live.compaction !== null && live.compaction !== undefined
-                                ? compactionSpan(live.compaction, now)
+                                ? compactionSpan(live.compaction, compactionNow)
                                 : live.totalMs,
                               t,
                             ),
@@ -4893,7 +4996,7 @@ function pillHint(live, base, t, now) {
                              * takes over the moment the fold reports it.
                              */
                             entry.row.compaction === true && entry.row.running === true
-                              ? compactionSpan(entry.row, now)
+                              ? compactionSpan(entry.row, compactionNow)
                               : entry.row.totalMs,
                             t,
                           ),
