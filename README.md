@@ -273,8 +273,8 @@ npm install dsh-recent-usage-metrics
 
 ## 发布
 
-推 `v*` 标签即由 GitHub Actions 自动发布，认证走 OIDC trusted publishing，
-**不需要任何 npm token**。
+推 `v*` 标签即由 GitHub Actions 自动发布：先发 npm（OIDC trusted publishing，
+**不需要任何 npm token**），再创建 GitHub Release。
 
 ```powershell
 npm version patch          # 改版本号并打 tag
@@ -283,6 +283,9 @@ git push --follow-tags     # 推送后自动发布
 
 工作流会先校验标签与 `package.json` 的版本一致，不一致直接失败，避免发错版本。
 发布产物带 provenance 签名，npm 上可在包页面看到来源证明。
+
+Release 备注直接取自 `CHANGELOG.md` 中该版本的段落，不维护第二份说明；条目缺失或为空
+时构建失败，不会发出没有说明的 Release。重复运行会更新已有条目。
 
 ## 目录结构
 
@@ -293,12 +296,14 @@ git push --follow-tags     # 推送后自动发布
 | `cordis.patch.yml` | 唯一插入的那一行 Loader 条目 |
 | `locale/en.json`、`locale/zh.json` | 插件管理器里显示的标题与说明 |
 | `icon.svg` | 插件图标 |
-| `CHANGELOG.md` | 各版本改动 |
-| `.github/workflows/publish.yml` | 推标签时自动发布到 npm |
+| `CHANGELOG.md` | 各版本改动，同时充当 Release 备注的来源 |
+| `.github/workflows/publish.yml` | 推标签时自动发 npm 并创建 GitHub Release |
+| `scripts/release-notes.mjs` | 从 `CHANGELOG.md` 抽出该版本的 Release 备注 |
 | `test/lifecycle.cjs` | 在 DOM/hook shim 上跑真实的客户端：指标、十行上限、插入顺序、点击开合、清理 |
 | `test/repro-coldstart.cjs` | 回归：冷页面必须首屏中文，且双向可切换 |
 | `test/repro-hmr.cjs` | 回归：重载不得与存活的字典占用冲突 |
 | `test/repro-log.cjs` | 用本机真实会话日志复核（见下节），无日志时自动跳过 |
+| `test/release-notes.cjs` | 校验 Release 备注的抽取规则与工作流接线 |
 
 ```powershell
 node test/lifecycle.cjs

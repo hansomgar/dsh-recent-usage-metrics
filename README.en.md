@@ -311,8 +311,8 @@ restart because there is none.
 
 ## Release
 
-Pushing a `v*` tag publishes automatically through GitHub Actions, authenticated with OIDC
-trusted publishing — **no npm token is involved**.
+Pushing a `v*` tag publishes automatically through GitHub Actions: it publishes to npm
+(OIDC trusted publishing — **no npm token is involved**) and then creates the GitHub Release.
 
 ```powershell
 npm version patch          # bump the version and create the tag
@@ -323,6 +323,10 @@ The workflow first checks that the tag matches the `package.json` version and fa
 mismatch, so a wrong version cannot slip out. Published tarballs carry a provenance statement,
 visible on the package page.
 
+The release notes are that version's section of `CHANGELOG.md`, so there is no second copy to
+keep in sync. A missing or empty section fails the build instead of publishing a release with
+no notes; re-running updates the existing entry.
+
 ## Layout
 
 | Path | Purpose |
@@ -332,12 +336,14 @@ visible on the package page.
 | `cordis.patch.yml` | The one inserted Loader row |
 | `locale/en.json`, `locale/zh.json` | Plugin Manager title and description |
 | `icon.svg` | Plugin icon |
-| `CHANGELOG.md` | What changed in each version |
-| `.github/workflows/publish.yml` | Publishes to npm when a tag is pushed |
+| `CHANGELOG.md` | What changed in each version; also the source of the release notes |
+| `.github/workflows/publish.yml` | Publishes to npm and creates the GitHub Release when a tag is pushed |
+| `scripts/release-notes.mjs` | Extracts that version's release notes from `CHANGELOG.md` |
 | `test/lifecycle.cjs` | Runs the real client against a DOM/hook shim: metrics, ten-row cap, insertion order, click/open, disposal |
 | `test/repro-coldstart.cjs` | Regression: a cold page must paint Chinese and stay switchable both ways |
 | `test/repro-hmr.cjs` | Regression: a reload must not collide with the live dictionary claim |
 | `test/repro-log.cjs` | Verifies against a real session log (see below); skips itself when none exists |
+| `test/release-notes.cjs` | Checks the release-note extraction rules and the workflow wiring |
 
 ```powershell
 node test/lifecycle.cjs
