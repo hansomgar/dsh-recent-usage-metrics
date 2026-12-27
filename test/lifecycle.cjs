@@ -9,6 +9,8 @@ const vm = require('node:vm')
 const path = require('node:path')
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'client', 'client.js'), 'utf8')
+/** Client code without comments, for assertions about what the plugin actually reads. */
+const clientCode = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
 
 let failures = 0
 const assert = (label, ok) => {
@@ -273,6 +275,189 @@ const textOf = (node) => {
 const normalize = (text) => text.replace(/\s+/gu, ' ').trim()
 const byClass = (name) => (element) => element.props.className === name
 
+/*
+ * Build the DSH 0.4 keyed ChatSnapshot from this suite's compact fixture shape.
+ *
+ * DSH 0.4 removed `ChatSnapshot.legacy`: consumers now read `snapshot.nodes` (keyed
+ * store, `values()` / `get()` / `source()`) and `snapshot.timeline` (`turns` map and
+ * `turnOrder`). The plugin no longer reads the legacy slice at all. Fixtures stay in the
+ * small authoring shape above — flat assistant nodes with timing, a streaming partial and
+ * running tool calls — and this helper materializes the real 0.4 node/timeline structures
+ * from it, so every test exercises the new API rather than a legacy stand-in.
+ *
+ * Step boundaries become timeline `start.time` events, assistant payloads lose their
+ * timing (as the real `assistant-step` payload does), and running tool calls become
+ * `tool-call` nodes whose `data.root` is the runnable block.
+ */
+const chatSnapshotCache = new WeakMap()
+const finiteOrNull = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null)
+function chatSnapshotFromFixture(fixture) {
+  const source = fixture ?? {}
+  const cached = chatSnapshotCache.get(source)
+  if (cached !== undefined) return cached
+  const turns = new Map()
+  const chatNodes = []
+  let seqSeed = 100
+  const ensureTurn = (turn, startTime) => {
+    let entry = turns.get(turn)
+    if (entry === undefined) {
+      entry = { turn, start: undefined, end: undefined, status: 'unknown', steps: [] }
+      turns.set(turn, entry)
+    }
+    const time = finiteOrNull(startTime)
+    if (time !== null && entry.start === undefined) {
+      entry.start = { type: 'turn/start', seq: seqSeed++, time }
+      entry.status = 'open'
+    }
+    return entry
+  }
+  const ensureStep = (turn, step, startTime) => {
+    const entry = ensureTurn(turn)
+    let location = entry.steps.find((candidate) => candidate.step === step)
+    if (location === undefined) {
+      location = {
+        turn,
+        step,
+        start: undefined,
+        end: undefined,
+        status: 'unknown',
+        data: { get: () => undefined, source: () => ({ getSnapshot: () => undefined, subscribe: () => () => {} }) },
+      }
+      entry.steps.push(location)
+    }
+    const time = finiteOrNull(startTime)
+    if (time !== null && location.start === undefined) {
+      location.start = { type: 'step/start', seq: seqSeed++, time }
+      location.status = 'open'
+    }
+    return location
+  }
+
+  for (const [turn, timing] of source.turnTimings ?? []) ensureTurn(turn, timing?.startTime)
+
+  for (const node of source.nodes ?? []) {
+    if (node === null || typeof node !== 'object') continue
+    if (node.kind === 'assistant') {
+      const timing = node.timing ?? {}
+      const start = finiteOrNull(timing.stepStartTime)
+      const end = finiteOrNull(timing.completedTime)
+      const location = ensureStep(node.turn, node.step, start)
+      if (end !== null && location.end === undefined) {
+        location.end = { type: 'step/end', seq: node.seq ?? ++seqSeed, time: end }
+      }
+      const blocks = node.blocks ?? []
+      const time = end ?? start ?? 0
+      const finalNode = {
+        kind: 'assistant',
+        seq: node.seq ?? ++seqSeed,
+        time,
+        turn: node.turn,
+        step: node.step,
+        blocks,
+        ...(node.usage === undefined ? {} : { usage: node.usage }),
+      }
+      const data = {
+        status: 'settled',
+        turn: node.turn,
+        step: node.step,
+        blocks,
+        time,
+        ...(node.usage === undefined ? {} : { usage: node.usage }),
+        finalNode,
+      }
+      chatNodes.push({
+        key: `assistant-step:${node.turn}:${node.step}`,
+        kind: 'assistant-step',
+        id: `${node.turn}:${node.step}`,
+        target: 'chat',
+        anchorSeq: node.seq ?? ++seqSeed,
+        location: { kind: 'step', turn: turns.get(node.turn), step: location },
+        visibility: 'visible',
+        data,
+      })
+      continue
+    }
+    if (node.kind === 'tool-result') {
+      chatNodes.push({
+        key: `tool-call:${node.callId ?? ++seqSeed}`,
+        kind: 'tool-call',
+        id: node.callId ?? String(seqSeed),
+        target: 'chat',
+        anchorSeq: node.seq ?? ++seqSeed,
+        location: { kind: 'unresolved' },
+        visibility: 'visible',
+        data: { root: { ...node, subCalls: node.subCalls ?? [] } },
+      })
+    }
+  }
+
+  if (source.partial !== null && source.partial !== undefined) {
+    const partial = source.partial
+    const location = ensureStep(partial.turn, partial.step, source.partialStart)
+    chatNodes.push({
+      key: `assistant-step:${partial.turn}:${partial.step}`,
+      kind: 'assistant-step',
+      id: `${partial.turn}:${partial.step}`,
+      target: 'chat',
+      anchorSeq: seqSeed++,
+      location: { kind: 'step', turn: turns.get(partial.turn), step: location },
+      visibility: 'visible',
+      data: {
+        status: 'running',
+        turn: partial.turn,
+        step: partial.step,
+        blocks: partial.blocks ?? [],
+        time: 0,
+      },
+    })
+  }
+
+  for (const [index, call] of (source.runningCalls ?? []).entries()) {
+    const turn = typeof call.turn === 'number' ? call.turn : source.partial?.turn ?? 0
+    const step = typeof call.step === 'number' ? call.step : source.partial?.step ?? 0
+    chatNodes.push({
+      key: `tool-call:running:${index}`,
+      kind: 'tool-call',
+      id: call.callId ?? `running-${index}`,
+      target: 'chat',
+      anchorSeq: seqSeed++,
+      location: { kind: 'unresolved' },
+      visibility: 'visible',
+      data: {
+        root: {
+          turn,
+          step,
+          callId: call.callId ?? `running-${index}`,
+          name: call.name ?? '',
+          time: Date.now(),
+          subCalls: call.subCalls ?? [],
+          ...call,
+        },
+      },
+    })
+  }
+
+  const values = chatNodes.slice()
+  const byKey = new Map(values.map((node) => [node.key, node]))
+  const empty = { getSnapshot: () => undefined, subscribe: () => () => {} }
+  const snapshot = {
+    order: values.map((node) => node.key),
+    nodes: {
+      get: (key) => byKey.get(key),
+      source: (key) => ({ getSnapshot: () => byKey.get(key), subscribe: () => () => {} }),
+      bottomSource: () => ({ getSnapshot: () => false, subscribe: () => () => {} }),
+      turnDataSource: () => ({ getSnapshot: () => [], subscribe: () => () => {} }),
+      processSource: () => empty,
+      values: () => values,
+    },
+    locations: { getTurn: () => [], getStep: () => [] },
+    navigation: { items: () => [] },
+    timeline: { turnOrder: [...turns.keys()].sort((a, b) => a - b), turns },
+  }
+  chatSnapshotCache.set(source, snapshot)
+  return snapshot
+}
+
 /* ------------------------------------------------------------------ */
 /* Load the module                                                     */
 /* ------------------------------------------------------------------ */
@@ -282,6 +467,19 @@ vm.runInContext(source, sandbox, { filename: 'client.js' })
 
 assert('exactly one module registered', mods.length === 1)
 assert('module id matches the package name', mods.length === 1 && mods[0].id === 'dsh-recent-usage-metrics')
+assert(
+  'the client never reads the ChatSnapshot.legacy slice removed in DSH 0.4',
+  /*
+   * Root cause of the 0.4.0-rc.1 "plugin did not start" report: `useLiveReading` read
+   * `snapshot.legacy.partial` during render, so the first composer render threw
+   * `TypeError: Cannot read properties of undefined (reading 'partial')` and the status
+   * pill never appeared. The code now reads `snapshot.nodes` / `snapshot.timeline` only.
+   */
+  !/\.legacy\b/.test(clientCode) &&
+    /snapshot\?\.nodes/.test(clientCode) &&
+    /snapshot\.nodes\.values\(\)/.test(clientCode) &&
+    /snapshot\?\.timeline/.test(clientCode),
+)
 
 const runtime = createRuntime()
 const exported = mods[0].factory(runtime.requireStub)
@@ -680,6 +878,7 @@ assert(
  * `statusInject` is assigned further down, once the entry is registered. */
 let modelRowsRef = () => []
 const modelRows = () => modelRowsRef()
+const rowByKey = (key) => modelRows().find((row) => row.key === key)
 /*
  * Read the live reading out of a rendered tree. The component publishes it on the trigger as
  * `data-live-phase`, which is the only place a test can observe the phase without reaching into
@@ -766,13 +965,13 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   modelRowsRef = () => statusInject.hooks.rows.getSnapshot()
   const t = localeStub.bind('dsh-recent-usage-metrics')
 
-  // The Chat store replaces its node array on every change; the test mirrors that so
-  // the selectors observe a new reference exactly as they would live.
-  const snapshot = { legacy: { nodes: [], turnTimings: new Map(), partial: null } }
+  // The Chat store replaces its node array on every change; the test mirrors that with
+  // a fresh fixture so the helper materializes a new keyed snapshot exactly as live.
+  let chatFixture = { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] }
   const nodes = []
   const addNode = (node) => {
     nodes.push(node)
-    snapshot.legacy.nodes = nodes.slice()
+    chatFixture = { ...chatFixture, nodes: nodes.slice() }
   }
   /*
    * The shipped Statistics target. The drawer now derives its rows from it, so the harness
@@ -813,7 +1012,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     ...statusInject,
     /* The framework's session snapshot: `running` is what stops the pill on any turn end. */
     useSession: (sel) => sel({ running: sessionRunningStub }),
-    useChat: (sel) => sel(snapshot),
+    useChat: (sel) => sel(chatSnapshotFromFixture(chatFixture)),
     useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
     useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
     statsSource: () =>
@@ -1043,7 +1242,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     blocks: [{ kind: 'text', text: '一二三四五六七八九十' }],
   })
   statusTree = await runtime.render(status.component, statusProps)
-  assert('ten CJK characters estimate to ten tokens', modelRows()[0].tokens === 10)
+  assert('ten CJK characters estimate to ten tokens', rowByKey('1:2')?.tokens === 10)
 
   /*
    * First-token time for replayed history.
@@ -1075,15 +1274,15 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     blocks: [{ kind: 'text', text: 'hi' }],
   })
   statusTree = await runtime.render(status.component, statusProps)
-  const dated = modelRows()[0]
+  const dated = rowByKey('2:0')
   assert(
     'a replayed step takes its first-token time from the Trajectory domain',
-    Math.round(dated.ttftMs) === 1400,
+    dated !== undefined && Math.round(dated.ttftMs) === 1400,
   )
   assert(
     'the recovered first-token time also fixes the decode speed',
     // 600 tokens over 35000-31400 = 3.6 s of decoding.
-    Math.round(dated.speed) === Math.round(600 / 3.6),
+    dated !== undefined && Math.round(dated.speed) === Math.round(600 / 3.6),
   )
   assert(
     'the Trajectory index is keyed by turn and step',
@@ -1109,7 +1308,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       blocks: [{ kind: 'text', text: 'x' }],
     })
     statusTree = await runtime.render(status.component, statusProps)
-    assert('a row seeded before the domain assembles has no first-token time', modelRows()[0].ttftMs === null)
+    assert('a row seeded before the domain assembles has no first-token time', rowByKey('91:0')?.ttftMs === null)
 
     // The domain now publishes; the stored row must be re-dated in place.
     trajectorySnapshot = {
@@ -1126,20 +1325,22 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     statusTree = await runtime.render(status.component, statusProps)
     assert(
       'a late Trajectory time fills a row that had none',
-      Math.round(modelRows()[0].ttftMs) === 1200,
+      Math.round(rowByKey('91:0')?.ttftMs) === 1200,
     )
     assert(
       'the repaired row is what the drawer holds',
-      modelRows()[0].ttftMs === 1200,
+      rowByKey('91:0')?.ttftMs === 1200,
     )
     assert(
-      'a step that already carries its own time keeps it',
+      'the fallback reads timing-free assistant payloads plus the keyed timeline',
       /*
-       * The repair only fills a missing figure. That is now structural rather than a guard
-       * on the way in: the fallback path recomputes every row from the node, and the node's
-       * own `firstTokenTime` wins over the Trajectory reconstruction in `dated()`.
+       * DSH 0.4's `assistant-step` payload carries no `timing`: the step start comes from
+       * `snapshot.timeline` and the first-token mark from the Trajectory domain. The old
+       * branch that preferred a node's own `timing.firstTokenTime` no longer exists.
        */
-      /if \(numberOrNull\(timing\.firstTokenTime\) !== null\) return readingOf\(node\)/.test(source),
+      /function readingOfAssistantStep\(data, start, first\)/.test(source) &&
+        /stepStartFromTimeline\(chatTimeline, data\.turn, data\.step\)/.test(source) &&
+        !/timing\.firstTokenTime\) !== null\) return readingOf/.test(source),
     )
   }
 
@@ -1160,7 +1361,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   statusTree = await runtime.render(status.component, statusProps)
   assert(
     '250 characters of tool-call JSON estimate to 100 tokens (2.5 chars/token)',
-    modelRows()[0].tokens === 100,
+    rowByKey('1:12')?.tokens === 100,
   )
   assert(
     'the two coefficients are distinct and documented',
@@ -1179,7 +1380,15 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       kind: 'assistant',
       turn: 2,
       step,
-      timing: { stepStartTime: step * 10000, firstTokenTime: step * 10000 + 200, completedTime: step * 10000 + 1200 },
+      /*
+       * Later than the turn-1 fixtures above: a real session's turn 2 starts after
+       * turn 1, so the time-sorted fallback rows put these at the top of the list.
+       */
+      timing: {
+        stepStartTime: 800000 + step * 10000,
+        firstTokenTime: 800000 + step * 10000 + 200,
+        completedTime: 800000 + step * 10000 + 1200,
+      },
       usage: { outputTokens: step },
       blocks: [{ kind: 'text', text: 'x' }],
     })
@@ -1400,7 +1609,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     kind: 'assistant',
     turn: 3,
     step: 0,
-    timing: { stepStartTime: 300000, firstTokenTime: 300300, completedTime: 301300 },
+    timing: { stepStartTime: 1_000_000, firstTokenTime: 1_000_300, completedTime: 1_001_300 },
     usage: { outputTokens: 777 },
     blocks: [{ kind: 'text', text: 'y' }],
   })
@@ -1459,16 +1668,15 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
   const liveStart = Date.now() - 2000
   const liveSnapshot = {
-    legacy: {
+
       nodes: [],
       turnTimings: new Map([[7, { startTime: liveStart }]]),
       partial: { turn: 7, step: 0, blocks: [{ kind: 'text', text: 'abc'.repeat(40) }] },
       runningCalls: [],
-    },
   }
   const liveProps = {
     ...statusInject,
-    useChat: (sel) => sel(liveSnapshot),
+    useChat: (sel) => sel(chatSnapshotFromFixture(liveSnapshot)),
     useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
     useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
     t,
@@ -1494,8 +1702,8 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   /*
    * The reading must start at `step/start`, not at the step's first visible block.
    *
-   * `legacy.partial` only appears once a step has visible content — a 1.9 s median after
-   * the step begins — which is almost the whole first-token latency. The Trajectory domain
+   * The running `assistant-step` only exposes blocks once a step has visible content — a
+   * 1.9 s median after the step begins — which is almost the whole first-token latency. The Trajectory domain
    * opens its assistant record on `step/start` and publishes `startedAt` immediately, so
    * reading its running request is what lets the figure count up from zero instead of
    * appearing at its final value.
@@ -1517,16 +1725,15 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       partial: null,
     }
     const earlySnapshot = {
-      legacy: {
+
         nodes: [],
         turnTimings: new Map([[21, { startTime: stepStart }]]),
         partial: null, // no Chat partial yet — this is the case that used to show nothing
         runningCalls: [],
-      },
     }
     const earlyProps = {
       ...statusInject,
-      useChat: (sel) => sel(earlySnapshot),
+      useChat: (sel) => sel(chatSnapshotFromFixture(earlySnapshot)),
       useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
       useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
       useTrajectory: (sel) => sel(trajectorySnapshot),
@@ -1588,16 +1795,16 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   /*
    * Tool-call arguments while they stream.
    *
-   * `legacy.partial.blocks` carries NO argument text during a call: the store's
+   * The running assistant-step's `blocks` carry NO argument text during a call: the store's
    * `tool-call-delta` branch copies `argsRaw` unchanged, so it stays empty until
    * `block-end`. The fragments accumulate on the call's own `args.chunks` view, reachable
-   * through `legacy.runningCalls`. Without reading that, the live token count freezes
+   * through the keyed snapshot's running `tool-call` nodes. Without reading that, the live token count freezes
    * whenever the model writes a file — and tool arguments are a median 93% of real
    * output, so the figure looked stalled for most of a step.
    */
   {
     const writingStep = {
-      legacy: {
+
         nodes: [],
         turnTimings: new Map([[8, { startTime: Date.now() - 3000 }]]),
         partial: { turn: 8, step: 0, blocks: [{ kind: 'text', text: 'a'.repeat(200) }] },
@@ -1611,11 +1818,10 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
             sealed: false,
           },
         ],
-      },
     }
     const writingProps = {
       ...statusInject,
-      useChat: (sel) => sel(writingStep),
+      useChat: (sel) => sel(chatSnapshotFromFixture(writingStep)),
       useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
       useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
       t,
@@ -1638,7 +1844,9 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       /function preparingArgsText\(/.test(source) &&
         /call\.phase !== 'preparing'/.test(source) &&
         /call\.args\?\.chunks/.test(source) &&
-        /snapshot\.legacy\.runningCalls/.test(source),
+        /runningCallsOf\(chatNodes, liveStep\)/.test(source) &&
+        /node\.kind !== 'tool-call'/.test(source) &&
+        /const root = node\.data\?\.root/.test(source),
     )
 
     /*
@@ -1784,7 +1992,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     /*
      * A finished turn must not keep a live row.
      *
-     * `legacy.partial` and the Trajectory domain's request list can outlive the turn they
+     * A running assistant-step and the Trajectory domain's request list can outlive the turn they
      * belong to: switch away from a streaming chat, let it finish in the background, and both
      * sources still describe it. With only those consulted, the pill went on counting and the
      * drawer kept its live row on a conversation that had already ended. The statistics fold
@@ -1808,16 +2016,15 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       statsSnapshot.turns[statsSnapshot.turns.length - 1].running = false
       statsSnapshot = { turns: statsSnapshot.turns.slice() }
       const staleStep = {
-        legacy: {
+
           nodes: [],
           turnTimings: new Map([[11, { startTime: 7_000_000 }]]),
           partial: { turn: 11, step: 0, blocks: [{ kind: 'text', text: 'still here' }] },
           runningCalls: [],
-        },
       }
       const closedProps = {
         ...statusInject,
-        useChat: (sel) => sel(staleStep),
+        useChat: (sel) => sel(chatSnapshotFromFixture(staleStep)),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         statsSource: () =>
@@ -1899,14 +2106,13 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       const toolsProps = {
         ...statusInject,
         useChat: (sel) =>
-          sel({
-            legacy: {
+          sel(chatSnapshotFromFixture({
+
               nodes: [],
               turnTimings: new Map([[60, { startTime: 5_000_000 }]]),
               partial: { turn: 60, step: 0, blocks: [{ kind: 'text', text: 'answering' }] },
               runningCalls: [],
-            },
-          }),
+          })),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: true }),
@@ -2006,7 +2212,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       const cancelledProps = {
         ...statusInject,
         useChat: (sel) =>
-          sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+          sel(chatSnapshotFromFixture({ nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] })),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: false }),
@@ -2108,7 +2314,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       const lateProps = {
         ...statusInject,
         useChat: (sel) =>
-          sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+          sel(chatSnapshotFromFixture({ nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] })),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: false }),
@@ -2196,14 +2402,13 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
         const staleProps = {
           ...statusInject,
           useChat: (sel) =>
-            sel({
-              legacy: {
+            sel(chatSnapshotFromFixture({
+
                 nodes: [],
                 turnTimings: new Map([[41, { startTime: 9_999_000 }]]),
                 partial: { turn: 41, step: 0, blocks: [{ kind: 'text', text: 'working' }] },
                 runningCalls: [],
-              },
-            }),
+            })),
           useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
           useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
           useSession: (sel) => sel({ running: true }),
@@ -2257,14 +2462,13 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       const stoppedProps = {
         ...statusInject,
         useChat: (sel) =>
-          sel({
-            legacy: {
+          sel(chatSnapshotFromFixture({
+
               nodes: [],
               turnTimings: new Map([[12, { startTime: 8_000_000 }]]),
               partial: { turn: 12, step: 0, blocks: [{ kind: 'text', text: 'cut off' }] },
               runningCalls: [],
-            },
-          }),
+          })),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: false }),
@@ -2388,31 +2592,22 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
    * TTFT origin. The settled figure is firstToken − stepStart. A live figure that used
    * the TURN start would overstate it by everything earlier in the turn (a 174 s median
    * in a real log), which is the "tens of seconds while thinking, a few seconds once it
-   * finishes" bug. A later step must therefore measure from the previous step's
-   * completion, not from the turn's start.
+   * finishes" bug. On DSH 0.4 the Chat snapshot's `timeline` gives every loaded step its
+   * own `start.time` (`step/start`), so a later step measures from that exact boundary.
    */
   {
     const turnStart = Date.now() - 120_000
-    const previousDone = Date.now() - 2_000
+    const stepOneStart = Date.now() - 2_000
     const laterStep = {
-      legacy: {
-        nodes: [
-          {
-            kind: 'assistant',
-            turn: 9,
-            step: 0,
-            timing: { stepStartTime: turnStart, firstTokenTime: turnStart + 300, completedTime: previousDone },
-            usage: { outputTokens: 50 },
-            blocks: [{ kind: 'text', text: 'q' }],
-          },
-        ],
-        turnTimings: new Map([[9, { startTime: turnStart }]]),
-        partial: { turn: 9, step: 1, blocks: [{ kind: 'text', text: 'abcd' }] },
-      },
+      nodes: [],
+      turnTimings: new Map([[9, { startTime: turnStart }]]),
+      partial: { turn: 9, step: 1, blocks: [{ kind: 'text', text: 'abcd' }] },
+      // Timeline step entry for the running step; the turn itself began 120 s ago.
+      partialStart: stepOneStart,
     }
     const laterProps = {
       ...statusInject,
-      useChat: (sel) => sel(laterStep),
+      useChat: (sel) => sel(chatSnapshotFromFixture(laterStep)),
       useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
       useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
       t,
@@ -2422,60 +2617,80 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     const ttftCell = findAll(laterTrigger, (el) => el.props['data-metric'] === 'ttft')[0]
     const shown = normalize(textOf(ttftCell ?? laterTrigger))
     assert(
-      'a later step measures TTFT from the previous step, not from the turn start',
-      // The observation fires at render time, ~2 s after `previousDone`; from the turn
-      // start it would read ~120 s.
+      'a later step measures TTFT from its timeline step start, not the turn start',
       (() => {
         const value = Number.parseFloat(shown)
-        return Number.isFinite(value) && value < 10
+        // ~2 s have elapsed since step/start; the turn start would read ~120 s.
+        return Number.isFinite(value) && value >= 1 && value < 10
       })(),
     )
     assert(
-      'the previous step ran no tools, so its completion is the origin',
-      // `completedTime` is only reached when the caller's step had no tool results.
-      /function stepStartOf\(/.test(source) &&
-        /const completed = numberOrNull\(previousNode\.timing\?\.completedTime\)/.test(source) &&
-        /turnTimings\?\.get\?\.\(turn\)\?\.startTime/.test(source),
+      'the live origin is read from snapshot.timeline rather than legacy turn timings',
+      /function stepStartOf\(stepRef, timeline\)/.test(source) &&
+        /stepStartFromTimeline\(timeline, turn, step\) \?\? turnStartFromTimeline\(timeline, turn\)/.test(source) &&
+        /snapshot\?\.timeline \?\? NO_CHAT_TIMELINE/.test(source) &&
+        !/turnTimings\?\.get/.test(source),
+    )
+
+    /*
+     * Without a loaded step boundary the turn start remains the fallback. This is the
+     * degraded case only; a snapshot carrying the boundary always prefers it.
+     */
+    const noStepBoundary = { ...laterStep, partialStart: undefined }
+    const fallbackTree = await runtime.render(status.component, {
+      ...laterProps,
+      useChat: (sel) => sel(chatSnapshotFromFixture(noStepBoundary)),
+    })
+    const fallbackTrigger = findAll(fallbackTree, (el) => String(el.props.className ?? '').includes('dsh-rum-live'))[0]
+    const fallbackTtft = findAll(fallbackTrigger, (el) => el.props['data-metric'] === 'ttft')[0]
+    const fallbackShown = normalize(textOf(fallbackTtft ?? fallbackTrigger))
+    assert(
+      'when the step boundary is absent the turn start supplies the fallback origin',
+      (() => {
+        const value = Number.parseFloat(fallbackShown)
+        return Number.isFinite(value) && value > 100
+      })(),
     )
   }
 
   /*
-   * The tool-result origin.
+   * Tool-phase steps use the same exact timeline origin.
    *
-   * `timing.completedTime` is the `assistant/message` time, which lands BEFORE a step's
-   * tools run. Using it as the next step's origin counted the entire tool execution into
-   * the live TTFT — a 243 ms median, but reaching 120 s in a real log. A step's last
-   * `tool/result` sits within 1 ms of its `step/end`, so that is the tight origin.
+   * `finalNode.time` is the `assistant/message` timestamp, which lands before the step's
+   * tools run; the next step's `step/start` is much later. The old Chat slice only had the
+   * turn's timing and the plugin reconstructed the origin from tool-result seq windows.
+   * DSH 0.4's timeline carries `step.start.time` directly, so settled `tool-call` nodes
+   * must not be required (and their `kind: 'tool-result'` root shape does not confuse the
+   * live reader). This pins that a step following a tool call reads its own start.
    */
   {
     const turnStart = Date.now() - 200_000
     const previousDone = Date.now() - 60_000      // the assistant message of step 0
-    const toolDone = Date.now() - 3_000           // step 0's tool finished much later
+    const toolDone = Date.now() - 3_000           // step 0's tools finished much later
+    const stepOneStart = Date.now() - 2_800       // step 1's own step/start
     const toolStep = {
-      legacy: {
-        nodes: [
-          {
-            kind: 'assistant',
-            seq: 100,
-            turn: 11,
-            step: 0,
-            timing: { stepStartTime: turnStart, firstTokenTime: turnStart + 300, completedTime: previousDone },
-            usage: { outputTokens: 50 },
-            blocks: [{ kind: 'text', text: 'q' }],
-          },
-          // A settled tool node: no turn/step, only seq/time — attributed by seq window.
-          { kind: 'tool-result', seq: 110, time: toolDone, callTime: previousDone + 10, callId: 'c1' },
-          { kind: 'tool-result', seq: 111, time: toolDone + 50, callTime: toolDone, callId: 'c2' },
-          // A tool result belonging to a LATER step must be excluded by the window.
-          { kind: 'tool-result', seq: 200, time: Date.now() - 100, callTime: toolDone, callId: 'c3' },
-        ],
-        turnTimings: new Map([[11, { startTime: turnStart }]]),
-        partial: { turn: 11, step: 1, blocks: [{ kind: 'text', text: 'abcd' }] },
-      },
+      nodes: [
+        {
+          kind: 'assistant',
+          seq: 100,
+          turn: 11,
+          step: 0,
+          timing: { stepStartTime: turnStart, firstTokenTime: turnStart + 300, completedTime: previousDone },
+          usage: { outputTokens: 50 },
+          blocks: [{ kind: 'text', text: 'q' }],
+        },
+        // Settled tool calls from step 0: in the keyed snapshot they are tool-call nodes
+        // whose root is a tool-result, with no timing fields on the Chat payload.
+        { kind: 'tool-result', seq: 110, time: toolDone, callTime: previousDone + 10, callId: 'c1' },
+        { kind: 'tool-result', seq: 111, time: toolDone + 50, callTime: toolDone, callId: 'c2' },
+      ],
+      turnTimings: new Map([[11, { startTime: turnStart }]]),
+      partial: { turn: 11, step: 1, blocks: [{ kind: 'text', text: 'abcd' }] },
+      partialStart: stepOneStart,
     }
     const toolProps = {
       ...statusInject,
-      useChat: (sel) => sel(toolStep),
+      useChat: (sel) => sel(chatSnapshotFromFixture(toolStep)),
       useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
       useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
       t,
@@ -2485,26 +2700,22 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     const toolTtft = findAll(toolTrigger, (el) => el.props['data-metric'] === 'ttft')[0]
     const toolShown = normalize(textOf(toolTtft ?? toolTrigger))
     assert(
-      'a step after a tool call measures from that tool result, not the assistant message',
+      'a step after a tool call measures from its own step start, not the assistant message',
       /*
-       * The tool finished ~3 s ago, the assistant message was 60 s ago. From the tool
-       * result the reading is single-digit seconds; from `completedTime` it would be ~60.
+       * The timeline step starts ~2.8 s ago, the assistant message was 60 s ago and the
+       * tools finished ~3 s ago. Reading finalNode.time or the turn start would be ~60 s.
        */
       (() => {
         const value = Number.parseFloat(toolShown)
-        return Number.isFinite(value) && value < 20
+        return Number.isFinite(value) && value >= 1 && value < 20
       })(),
     )
     assert(
-      'tool results are attributed by seq window, not by timestamp',
-      // A resumed log replays steps, so timestamps repeat; seq is the stable ordering.
-      /node\.kind !== 'tool-result'/.test(source) &&
-        /seq <= previousSeq \|\| seq >= currentSeq/.test(source) &&
-        /lastToolTime === null \|\| at > lastToolTime/.test(source),
-    )
-    assert(
-      'a tool result outside the window is ignored',
-      /const currentSeq = numberOrNull\(findStep\(step\)\?\.seq\) \?\? Number\.POSITIVE_INFINITY/.test(source),
+      'tool-result seq reconstruction is gone; the timeline is the sole origin source',
+      !/node\.kind !== 'tool-result'/.test(source) &&
+        !/previousNode\.timing\?\.completedTime/.test(source) &&
+        !/lastToolTime === null \|\| at > lastToolTime/.test(source) &&
+        /function stepLocationOf\(timeline, turn, step\)/.test(source),
     )
   }
 
@@ -2891,10 +3102,10 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
         blocks: [{ kind: 'text', text: 'c'.repeat(120) }],
       },
     ]
-    const fallbackChat = { legacy: { nodes: fallbackNodes, turnTimings: new Map(), partial: null, runningCalls: [] } }
+    const fallbackChat = { nodes: fallbackNodes, turnTimings: new Map(), partial: null, runningCalls: [] }
     const fallbackProps = {
       ...statusInject,
-      useChat: (sel) => sel(fallbackChat),
+      useChat: (sel) => sel(chatSnapshotFromFixture(fallbackChat)),
       useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
       useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
       useSession: (sel) => sel({ running: false }),
@@ -2967,7 +3178,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     {
       const chosenProps = {
         ...statusInject,
-        useChat: (sel) => sel(fallbackChat),
+        useChat: (sel) => sel(chatSnapshotFromFixture(fallbackChat)),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: false }),
@@ -3167,7 +3378,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       const toolProps = {
         ...statusInject,
         useChat: (sel) =>
-          sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+          sel(chatSnapshotFromFixture({ nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] })),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: false }),
@@ -3318,7 +3529,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       const hintProps = {
         ...statusInject,
         useChat: (sel) =>
-          sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+          sel(chatSnapshotFromFixture({ nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] })),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: true }),
@@ -3535,7 +3746,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       const toolProps = {
         ...statusInject,
         useChat: (sel) =>
-          sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+          sel(chatSnapshotFromFixture({ nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] })),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: true }),
@@ -3849,7 +4060,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       const planProps = {
         ...statusInject,
         useChat: (sel) =>
-          sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+          sel(chatSnapshotFromFixture({ nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] })),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: false }),
@@ -3975,7 +4186,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       const switchProps = {
         ...statusInject,
         useChat: (sel) =>
-          sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+          sel(chatSnapshotFromFixture({ nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] })),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: false }),
@@ -4101,7 +4312,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       const modelProps = {
         ...statusInject,
         useChat: (sel) =>
-          sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+          sel(chatSnapshotFromFixture({ nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] })),
         useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
         useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
         useSession: (sel) => sel({ running: false }),
@@ -4221,7 +4432,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     const compactingProps = {
       ...statusInject,
       useChat: (sel) =>
-        sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+        sel(chatSnapshotFromFixture({ nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] })),
       useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
       useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
       useSession: (sel) => sel({ running: sessionRunningStub }),
@@ -4436,7 +4647,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     const baseProps = {
       ...statusInject,
       useChat: (sel) =>
-        sel({ legacy: { nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] } }),
+        sel(chatSnapshotFromFixture({ nodes: [], turnTimings: new Map(), partial: null, runningCalls: [] })),
       useGeek: (sel) => sel(statusInject.hooks.geek.getSnapshot()),
       useRows: (sel) => sel(statusInject.hooks.rows.getSnapshot()),
       useSession: (sel) => sel({ running: false }),
@@ -4506,9 +4717,13 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     )
 
     /*
-     * An automatic compaction is already in the statistics fold. The Trajectory node for the
-     * same transaction must be ignored, or the drawer lists the compaction twice and the live
-     * row starts tracking a second copy of it.
+     * An automatic compaction is already in the statistics fold. The Trajectory request for
+     * the same transaction must be ignored, or the drawer lists the compaction twice and the
+     * live row starts tracking a second copy of it.
+     *
+     * DSH 0.4's Trajectory snapshot puts compaction transactions in `requests[]` as
+     * `purpose: 'compaction'` entries — not in `eventNodes` (which holds finalized
+     * ConversationNodes only). These fixtures use that real snapshot shape.
      */
     statsSnapshot = { turns: [] }
     statsSteps.length = 0
@@ -4529,22 +4744,18 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     const autoTree = await runtime.render(status.component, {
       ...baseProps,
       useTrajectory: () => ({
-        eventNodes: [
+        eventNodes: [],
+        requests: [
           {
-            kind: 'compaction',
-            seq: 901,
-            request: {
-              purpose: 'compaction',
-              startSeq: 901,
-              turn: 40,
-              startedAt: Date.now() - 900,
-              completedAt: null,
-              status: 'running',
-              providerMetadata: { provider: 'buddy', model: 'auto-summariser' },
-            },
+            purpose: 'compaction',
+            startSeq: 901,
+            turn: 40,
+            startedAt: Date.now() - 900,
+            completedAt: null,
+            status: 'running',
+            providerMetadata: { provider: 'buddy', model: 'auto-summariser' },
           },
         ],
-        requests: [],
       }),
     })
     assert(
@@ -4557,27 +4768,23 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       modelRows().filter((row) => row.compaction === true).length === 0,
     )
 
-    /* 2. A running manual /compact, seen only through the Trajectory nodes. */
+    /* 2. A running manual /compact, seen only through the Trajectory requests. */
     statsSnapshot = { turns: [] }
     statsSteps.length = 0
     const manualStart = Date.now() - 2_000
     const manualTrajectory = {
-      eventNodes: [
+      eventNodes: [],
+      requests: [
         {
-          kind: 'compaction',
-          seq: 900,
-          request: {
-            purpose: 'compaction',
-            startSeq: 900,
-            turn: null,
-            startedAt: manualStart,
-            completedAt: null,
-            status: 'running',
-            providerMetadata: { provider: 'buddy', model: 'manual-summariser' },
-          },
+          purpose: 'compaction',
+          startSeq: 900,
+          turn: null,
+          startedAt: manualStart,
+          completedAt: null,
+          status: 'running',
+          providerMetadata: { provider: 'buddy', model: 'manual-summariser' },
         },
       ],
-      requests: [],
     }
     const manualProps = { ...baseProps, useTrajectory: () => manualTrajectory }
     const manualTree = await runtime.render(status.component, manualProps)
@@ -4604,23 +4811,19 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
     /* 3. Once it lands, the manual compaction becomes history like any other row. */
     const finishedTrajectory = {
-      eventNodes: [
+      eventNodes: [],
+      requests: [
         {
-          kind: 'compaction',
-          seq: 900,
-          request: {
-            purpose: 'compaction',
-            startSeq: 900,
-            turn: null,
-            startedAt: manualStart,
-            completedAt: manualStart + 4_000,
-            status: 'complete',
-            providerMetadata: { provider: 'buddy', model: 'manual-summariser' },
-            usage: { inputTokens: 1_000, cacheReadTokens: 900, outputTokens: 1_200 },
-          },
+          purpose: 'compaction',
+          startSeq: 900,
+          turn: null,
+          startedAt: manualStart,
+          completedAt: manualStart + 4_000,
+          status: 'complete',
+          providerMetadata: { provider: 'buddy', model: 'manual-summariser' },
+          usage: { inputTokens: 1_000, cacheReadTokens: 900, outputTokens: 1_200 },
         },
       ],
-      requests: [],
     }
     const finishedTree = await runtime.render(status.component, {
       ...baseProps,
@@ -4641,6 +4844,19 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
     assert(
       'the finished manual compaction keeps the compacted phase',
       liveOf(finishedTree)?.phase === 'compacted',
+    )
+    assert(
+      'manual compactions are read from Trajectory requests[], not from finalized eventNodes',
+      (() => {
+        const start = source.indexOf('function compactionsFromTrajectory(')
+        const body = start < 0 ? '' : source.slice(start, start + 1_100)
+        return (
+          /const requests = trajectorySnapshot\?\.requests/.test(body) &&
+          /request\.purpose !== 'compaction'/.test(body) &&
+          !/eventNodes/.test(body) &&
+          !/node\.kind/.test(body)
+        )
+      })(),
     )
   }
 

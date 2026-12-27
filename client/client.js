@@ -17,8 +17,10 @@
  * 2. `conversation.composer.dock` — in Geek mode, the compact reading of the newest
  *    request at the left of the composer status row, and the glass drawer listing
  *    the last ten requests. Every figure is derived from a settled assistant step:
- *    `timing.stepStartTime` → `timing.firstTokenTime` → `timing.completedTime`,
- *    plus the provider `usage.outputTokens` when the provider reported it.
+ *    its step `start.time` → Trajectory `timing.firstTokenTime` → `finalNode.time`,
+ *    plus the provider `usage.outputTokens` when the provider reported it. On DSH 0.4+
+ *    these come from the keyed `ChatSnapshot` (`nodes`, `timeline`), never from the
+ *    removed `snapshot.legacy` slice.
  *
  * Everything that outlives a render is created inside `ctx.effect`, so disabling
  * the plugin restores the shipped row and removes every listener.
@@ -60,7 +62,7 @@ window.__ModuleLoader__.load({
      * and a stale value here is exactly what the header tooltip exists to expose — so it has to
      * be visible in the file that actually ships.
      */
-    const VERSION = '0.8.9'
+    const VERSION = '0.9.0'
 
     const MAX_ROWS = 10
     /** Shipped Chat settings namespace and field the two native levels persist through. */
@@ -1122,99 +1124,130 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The timeline entry for one step, when the loaded window contains it.
+     *
+     * DSH 0.4's keyed Chat snapshot replaced `legacy.turnTimings` with
+     * `snapshot.timeline`. A turn location carries its `start` / `end` session events and
+     * one entry per loaded step, each with the same event boundaries. `start.time` is the
+     * `step/start` timestamp — the exact per-step origin the old turn-only timing could
+     * not provide and had to reconstruct from the previous step's completion.
+     */
+    function stepLocationOf(timeline, turn, step) {
+      const turns = timeline?.turns
+      const location = turns !== null && typeof turns?.get === 'function' ? turns.get(turn) : undefined
+      const steps = location?.steps
+      if (!Array.isArray(steps)) return undefined
+      return steps.find((entry) => entry?.step === step)
+    }
+
+    function stepStartFromTimeline(timeline, turn, step) {
+      return numberOrNull(stepLocationOf(timeline, turn, step)?.start?.time)
+    }
+
+    function turnStartFromTimeline(timeline, turn) {
+      const turns = timeline?.turns
+      const location = turns !== null && typeof turns?.get === 'function' ? turns.get(turn) : undefined
+      return numberOrNull(location?.start?.time)
+    }
+
+    /**
+     * Whether a Chat node is an assistant step.
+     *
+     * In DSH 0.4's keyed snapshot the renderer kind is `assistant-step` and the payload
+     * lives under `data`; the old flat `kind: 'assistant'` node array is gone. The payload
+     * carries no timing fields: step boundaries come from `snapshot.timeline`, and the
+     * first-token mark comes from the Trajectory domain (see `firstTokenIndex`).
+     */
+    const isAssistantStepNode = (node) =>
+      node !== null &&
+      typeof node === 'object' &&
+      node.kind === 'assistant-step' &&
+      node.data !== null &&
+      typeof node.data === 'object'
+
+    /**
+     * The assistant step currently streaming, or null.
+     *
+     * The keyed snapshot keeps hidden nodes, including a running `assistant-step` whose
+     * visible blocks are still empty. Pick the newest running step by turn and step so a
+     * stale record can never shadow the request that just started. The payload has the
+     * same `turn`, `step`, `blocks` and `status` fields the old `legacy.partial` exposed.
+     */
+    function runningAssistantStepOf(chatNodes) {
+      let best = null
+      for (const node of chatNodes ?? []) {
+        if (!isAssistantStepNode(node)) continue
+        const data = node.data
+        if (data.status !== 'running') continue
+        if (typeof data.turn !== 'number' || typeof data.step !== 'number') continue
+        if (
+          best === null ||
+          data.turn > best.turn ||
+          (data.turn === best.turn && data.step > best.step)
+        ) {
+          best = data
+        }
+      }
+      return best
+    }
+
+    /**
+     * Running tool calls belonging to one step, read from the keyed Chat snapshot.
+     *
+     * A `tool-call` node carries the root lifecycle in `data.root`; nested PTC calls hang
+     * off its `subCalls[]`. A root without `kind` is still running (`phase: 'preparing'`
+     * while its arguments stream, `phase: 'start'` once dispatched); a root with
+     * `kind: 'tool-result'` has settled. Preparing calls keep their streamed fragments on
+     * `args.chunks`, which is what keeps the live token estimate moving while the model
+     * writes a large tool argument.
+     */
+    function runningCallsOf(chatNodes, stepRef) {
+      const calls = []
+      const visit = (call) => {
+        if (call === null || typeof call !== 'object') return
+        if (!('kind' in call) && (call.phase === 'preparing' || call.phase === 'start')) {
+          calls.push(call)
+          for (const sub of call.subCalls ?? []) visit(sub)
+          return
+        }
+        if ('kind' in call && Array.isArray(call.subCalls)) {
+          for (const sub of call.subCalls) {
+            if (sub !== null && typeof sub === 'object' && !('kind' in sub)) visit(sub)
+          }
+        }
+      }
+      for (const node of chatNodes ?? []) {
+        if (node === null || typeof node !== 'object') continue
+        if (node.kind !== 'tool-call') continue
+        const root = node.data?.root
+        if (root === null || typeof root !== 'object') continue
+        if (stepRef !== null && stepRef !== undefined) {
+          if (typeof root.turn === 'number' && root.turn !== stepRef.turn) continue
+          if (typeof root.step === 'number' && root.step !== stepRef.step) continue
+        }
+        visit(root)
+      }
+      return calls
+    }
+
+    /**
      * One settled assistant step as a request reading.
      *
-     * `stepStartTime` is when the request was issued for that step, `firstTokenTime`
-     * when the first visible delta arrived, `completedTime` when the step settled, so
-     * TTFT and the total wall time are exact when the agent recorded them. Output
-     * tokens are the provider's own `usage` count; the character estimate exists only
-     * for a step that carries no usage at all.
+     * `start` and `first` come from the Trajectory timeline and the Chat snapshot's
+     * `timeline`; the payload itself carries `blocks`, provider `usage`, and `finalNode.time`
+     * (the `assistant/message` moment — the old `timing.completedTime`). Output tokens are the
+     * provider's own count; the character estimate exists only for a step without usage.
      */
-    /**
-     * Time of the first qualifying member inside one packed delta run.
-     *
-     * A run stores its fragments compactly: `time0` is the first fragment's time and
-     * `dt[i - 1]` is the gap before fragment `i`, so a member's time is a prefix sum.
-     */
-    function firstRunMemberTime(run, predicate) {
-      const fragments = run.type === 'tool-call-chunks' ? run.args : run.texts
-      if (!Array.isArray(fragments)) return null
-      let at = numberOrNull(run.time0)
-      if (at === null) return null
-      for (let index = 0; index < fragments.length; index += 1) {
-        if (index > 0) {
-          const gap = numberOrNull(run.dt?.[index - 1])
-          if (gap === null) return null
-          at += gap
-        }
-        if (predicate(fragments[index])) return at
-      }
-      return null
-    }
-
-    /** Mirrors the shipped `isTokenDelta`: a non-empty text/reasoning/tool-call delta. */
-    function isTokenDeltaChunk(chunk) {
-      if (chunk === null || typeof chunk !== 'object') return false
-      if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') return chunk.text !== ''
-      if (chunk.type === 'tool-call-delta') {
-        return chunk.argumentsDelta !== '' || chunk.name !== undefined
-      }
-      return false
-    }
-
-    /**
-     * The first-token moment recorded in a settled message's chunk timeline.
-     *
-     * `assistant/message.data.stream` keeps the whole stream with timestamps, so the
-     * moment the model first produced output is recoverable from a replayed session.
-     * This is the same reconstruction the shipped trajectory panel performs, which is
-     * why that panel can show a first-token latency for history whose live stream state
-     * the Chat store no longer holds.
-     *
-     * `block-start` announces a block but carries no output, so it is not a candidate.
-     */
-    function firstTokenTimeOfStream(stream) {
-      if (!Array.isArray(stream)) return null
-      for (const record of stream) {
-        if (record === null || typeof record !== 'object') continue
-        if (record.type === 'chunk') {
-          if (!isTokenDeltaChunk(record.chunk)) continue
-          const at = numberOrNull(record.time)
-          if (at !== null) return at
-          continue
-        }
-        // A packed run: a name-bearing tool call starts at its first member, otherwise
-        // the first non-empty fragment marks the token.
-        if (record.type === 'tool-call-chunks' && record.name !== undefined) {
-          const at = numberOrNull(record.time0)
-          if (at !== null) return at
-          continue
-        }
-        const at = firstRunMemberTime(record, (fragment) => fragment !== '')
-        if (at !== null) return at
-      }
-      return null
-    }
-
-    function readingOf(node) {
-      const timing = node?.timing ?? {}
-      const start = numberOrNull(timing.stepStartTime)
-      const end = numberOrNull(timing.completedTime)
-      /*
-       * The live store records `firstTokenTime` only for a step that streamed during this
-       * page's lifetime. A step replayed from the session log has no such field, but its
-       * message carries the chunk timeline, so recover the mark from there. This is what
-       * lets a seeded history row show a real first-token latency instead of "--".
-       */
-      const first =
-        numberOrNull(timing.firstTokenTime) ?? firstTokenTimeOfStream(node?.stream)
-      // `usage` sits on the node; the nested spelling covers a shape variant that
-      // keeps it under the step data instead.
-      const exact = completionTokensOf(node?.usage, node?.data?.usage)
-      const tokens = exact ?? estimateTokens(node?.blocks)
-      const ttftMs = start !== null && first !== null ? Math.max(0, first - start) : null
+    function readingOfAssistantStep(data, start, first) {
+      const end =
+        numberOrNull(data?.finalNode?.time) ?? numberOrNull(data?.time)
+      const firstMs = numberOrNull(first)
+      // `usage` sits on the step payload; the final node keeps its own copy as well.
+      const exact = completionTokensOf(data?.usage, data?.finalNode?.usage)
+      const tokens = exact ?? estimateTokens(data?.blocks)
+      const ttftMs = start !== null && firstMs !== null ? Math.max(0, firstMs - start) : null
       const totalMs = start !== null && end !== null ? Math.max(0, end - start) : null
-      const decodeMs = first !== null && end !== null ? Math.max(0, end - first) : null
+      const decodeMs = firstMs !== null && end !== null ? Math.max(0, end - firstMs) : null
       const speed =
         tokens > 0 && decodeMs !== null && decodeMs > 0
           ? tokens / (decodeMs / 1000)
@@ -1222,7 +1255,7 @@ window.__ModuleLoader__.load({
             ? tokens / (totalMs / 1000)
             : null
       return {
-        key: `${node?.turn ?? 0}:${node?.step ?? 0}`,
+        key: `${data?.turn ?? 0}:${data?.step ?? 0}`,
         // The clock reads the step's own start, matching the statistics-derived rows: a
         // row means "when this request was issued", not when it finished.
         at: start ?? end ?? Date.now(),
@@ -1236,9 +1269,6 @@ window.__ModuleLoader__.load({
         amortized: tokens > 0 && totalMs !== null && totalMs > 0 ? tokens / (totalMs / 1000) : null,
       }
     }
-
-    const isAssistantNode = (node) =>
-      node !== null && typeof node === 'object' && node.kind === 'assistant'
 
     /**
      * The session statistics target, which the shipped Statistics view reads.
@@ -1487,21 +1517,19 @@ window.__ModuleLoader__.load({
      *
      * `/compact` runs BETWEEN turns: its `compaction/start` carries `turn: null`, and the
      * statistics fold groups compactions by turn, so a manual one is dropped before it ever
-     * reaches `turn.compactions[]`. The Trajectory domain keeps it anyway, as a `compaction`
-     * node whose request has `startedAt`, `completedAt`, `status`, the summarising model and
-     * the usage — everything a row needs.
+     * reaches `turn.compactions[]`. The Trajectory domain keeps it anyway — not in
+     * `eventNodes` (only finalized conversation nodes land there), but in `requests[]` as a
+     * `purpose: 'compaction'` entry whose `turn` is null, with `startedAt`, `completedAt`,
+     * `status`, `providerMetadata` / `requestConfig` and `usage` — everything a row needs.
      *
      * Only turn-less compactions are returned: a compaction with a turn is already in the
      * statistics fold, and including both copies would list it twice.
      */
     function compactionsFromTrajectory(trajectorySnapshot) {
-      const nodes = trajectorySnapshot?.eventNodes
-      if (!Array.isArray(nodes)) return []
+      const requests = trajectorySnapshot?.requests
+      if (!Array.isArray(requests)) return []
       const rows = []
-      for (const node of nodes) {
-        if (node === null || typeof node !== 'object') continue
-        if (node.kind !== 'compaction') continue
-        const request = node.request
+      for (const request of requests) {
         if (request === null || typeof request !== 'object') continue
         if (request.purpose !== 'compaction') continue
         if (numberOrNull(request.turn) !== null) continue
@@ -2986,30 +3014,29 @@ function pillHint(live, base, t, now) {
     /**
      * Live reading of the step streaming right now.
      *
-     * The Chat snapshot exposes the running step only as `legacy.partial` (turn, step,
-     * blocks) — it carries the turn's start but no per-step start. Two things make a
-     * live TTFT honest:
+     * DSH 0.4's keyed Chat snapshot exposes a streaming step as an `assistant-step` node
+     * whose status is `running` (turn, step, blocks). Its `snapshot.timeline` also carries
+     * every loaded step's own `start` event. Two things make a live TTFT honest:
      *
      * 1. A step-level origin. The shipped settled reading is
      *    `firstTokenTime - stepStartTime`, so the live figure must use the same origin.
      *    Using the turn's start overstates TTFT by everything earlier in the turn: in a
      *    real session log the gap from turn start to a later step's start is a 174 s
-     *    median and reaches 2720 s. The best available proxy is the completion time of
-     *    the latest settled step in the same turn (the next step begins right after it),
-     *    falling back to the turn's start for a turn's first step.
+     *    median and reaches 2720 s. The timeline's `step.start.time` is that exact
+     *    origin; only when the step boundary is absent does it fall back to the turn start.
      * 2. First delta, not first visible text. The settled `firstTokenTime` counts
-     *    reasoning and tool-call deltas too, and `legacy.partial` only appears once the
-     *    step has visible content — which is that first delta. So the moment a new
-     *    partial key appears is the first-token moment.
+     *    reasoning and tool-call deltas too. When the Trajectory timing is not available
+     *    yet, the first visible block a running assistant-step carries is the first-token
+     *    moment.
      */
     /**
      * Character count of the argument text a tool call has streamed so far.
      *
      * The Chat store accumulates a preparing call's argument fragments on the call's own
-     * `args` view (`chunks`, a public field) and only settles them into a block at
-     * `block-end`. `legacy.partial.blocks` therefore carries NO argument text while a call
-     * is still being written — `updateChunk`'s `tool-call-delta` branch copies `argsRaw`
-     * unchanged, so it stays empty until the block ends.
+     * `args` view (`chunks`) and only settles them into a block at `block-end`. The
+     * assistant-step's `blocks` therefore carry NO argument text while a call is still
+     * being written — `updateChunk`'s `tool-call-delta` branch copies `argsRaw` unchanged,
+     * so it stays empty until the block ends.
      *
      * That matters because tool arguments dominate real output: across 874 settled steps
      * of a session log they were a median **93%** of the estimated tokens, and 98% of
@@ -3037,8 +3064,8 @@ function pillHint(live, base, t, now) {
     /**
      * The assistant request the Trajectory domain currently has in flight.
      *
-     * This is the earliest signal a browser-only plugin can get. The Chat store's
-     * `legacy.partial` only appears once a step has a visible block — measured against a
+     * This is the earliest signal a browser-only plugin can get. The Chat snapshot's
+     * running assistant-step only becomes visible once a step has a block — measured against a
      * real log, that is a 1.9 s median (p90 2.9 s) after the step starts, which is exactly
      * the span a first-token latency mostly measures. The Trajectory domain instead opens
      * its assistant record on `step/start` itself and publishes the whole step boundary
@@ -3070,7 +3097,7 @@ function pillHint(live, base, t, now) {
      */
     function firstTokenOfStep(trajectorySnapshot, key) {
       const partial = trajectorySnapshot?.partial
-      if (partial !== null && partial !== undefined) {
+      if (partial !== null && partial !== undefined && `${partial.turn}:${partial.step}` === key) {
         const at = numberOrNull(partial.timing?.firstTokenTime)
         if (at !== null) return at
       }
@@ -3087,7 +3114,6 @@ function pillHint(live, base, t, now) {
     }
 
     function useLiveReading(
-      useChat,
       enabled,
       trajectory,
       runningStatsStep,
@@ -3096,11 +3122,16 @@ function pillHint(live, base, t, now) {
       sessionStats,
       models,
       manualCompactions,
+      chatNodes,
+      chatTimeline,
     ) {
-      const partial = useChat((snapshot) => snapshot.legacy.partial)
-      const nodes = useChat((snapshot) => snapshot.legacy.nodes)
-      const turnTimings = useChat((snapshot) => snapshot.legacy.turnTimings)
-      const runningCalls = useChat((snapshot) => snapshot.legacy.runningCalls)
+      /*
+       * The keyed Chat snapshot is read once in `GeekStatus` and handed down as stable
+       * values: the streaming assistant-step payload, and the timeline that carries each
+       * loaded step's own `start` event. No `snapshot.legacy` slice is consulted — DSH
+       * 0.4 removed it.
+       */
+      const partial = useMemo(() => runningAssistantStepOf(chatNodes), [chatNodes])
 
       /*
        * A step is live from `step/start`, not from its first visible block.
@@ -3110,7 +3141,7 @@ function pillHint(live, base, t, now) {
        *    Statistics view renders, so it appears at once and never disagrees with the rows.
        * 2. The Trajectory domain's running request — authoritative when present, but it lags
        *    a fold that has already seen `step/start`.
-       * 3. `legacy.partial`, which only exists once the step has visible content.
+       * 3. The running `assistant-step` node, which only exists once the step has blocks.
        *
        * Reading the statistics first is what keeps the live row and the numbered rows from
        * disagreeing: a step the fold calls running is excluded from the list by key, and the
@@ -3233,6 +3264,28 @@ function pillHint(live, base, t, now) {
               : { turn: partial.turn, step: partial.step }
             : { turn: request.turn, step: request.step }
       /*
+       * A running assistant-step may still describe the previous request while a newer
+       * step has already been announced by the statistics fold or the Trajectory domain.
+       * Only blocks belonging to the live step may contribute to its estimate.
+       */
+      const livePartial =
+        partial !== null &&
+        partial !== undefined &&
+        liveStep !== null &&
+        partial.turn === liveStep.turn &&
+        partial.step === liveStep.step
+          ? partial
+          : null
+      /*
+       * Preparing tool calls for this step only. The keyed Chat snapshot keeps every
+       * materialized `tool-call` node, including closed ones from earlier steps, so the
+       * step filter is what keeps their streamed arguments out of the live count.
+       */
+      const runningCalls = useMemo(
+        () => runningCallsOf(chatNodes, liveStep),
+        [chatNodes, liveStep?.turn, liveStep?.step],
+      )
+      /*
        * A compaction is live too, even though it has no step: the clock has to tick for its
        * running span, and the early returns below gate on this flag.
        */
@@ -3249,8 +3302,8 @@ function pillHint(live, base, t, now) {
       /*
        * The first-token mark of the running step, from the tightest source available: the
        * Trajectory timeline (exact, reconstructed by that domain), else the moment a new
-       * partial key first appeared — `legacy.partial` only exists once the step has visible
-       * content, so that appearance IS the first delta.
+       * running assistant-step key first appeared with visible blocks — that appearance IS
+       * the first delta.
        */
       useEffect(() => {
         /*
@@ -3273,13 +3326,12 @@ function pillHint(live, base, t, now) {
         }
         if (
           observation.current.firstTokenAt === null &&
-          partial !== null &&
-          partial !== undefined &&
-          blocksHaveText(partial.blocks)
+          livePartial !== null &&
+          blocksHaveText(livePartial.blocks)
         ) {
           observation.current = { key, firstTokenAt: Date.now() }
         }
-      }, [running, liveStep, trajectory, partial])
+      }, [running, liveStep, trajectory, livePartial])
 
       if (!running) return null
 
@@ -3292,7 +3344,8 @@ function pillHint(live, base, t, now) {
        *    the new request from the old one's origin — the stale total that kept growing.
        * 2. The Trajectory domain's `startedAt`, also from `step/start`, but a publication can
        *    lag the fold.
-       * 3. Reconstruction from the previous step's last tool result, then the turn's start.
+       * 3. The Chat snapshot's timeline: this step's own `start.time`, or the turn's start
+       *    when that boundary is not loaded.
        */
       /*
        * The model for the running step, worked out the same way the drawer does it: a header
@@ -3340,16 +3393,16 @@ function pillHint(live, base, t, now) {
       const start =
         statsStart ??
         numberOrNull(request?.startedAt) ??
-        stepStartOf(liveStep, nodes, turnTimings)
+        stepStartOf(liveStep, chatTimeline)
       const key = `${liveStep.turn}:${liveStep.step}`
       const firstTokenAt = observation.current.firstTokenAt
       /*
        * Blocks cover the prose and reasoning; a preparing tool call's arguments live only
        * on `runningCalls`, so count those separately at the tool-argument coefficient.
        */
-      const tokens = partial === null || partial === undefined
+      const tokens = livePartial === null || livePartial === undefined
         ? Math.round(tokensOfSegment(preparingArgsText(runningCalls), CHARS_PER_TOKEN_TOOL_ARGS))
-        : estimateTokens(partial.blocks) +
+        : estimateTokens(livePartial.blocks) +
           Math.round(tokensOfSegment(preparingArgsText(runningCalls), CHARS_PER_TOKEN_TOOL_ARGS))
 
       /*
@@ -3495,60 +3548,19 @@ function pillHint(live, base, t, now) {
     /**
      * The moment the running step actually began.
      *
-     * `timing.completedTime` is NOT a step's end: Chat sets it to the `assistant/message`
-     * event time, which lands *before* the step's tools run. Using it as the next step's
-     * origin counts the whole tool execution into that step's live TTFT — in a real
-     * session log that gap has a 243 ms median but reaches 120 s, which is why a live
-     * reading could show six seconds and settle at two.
-     *
-     * What does mark the end of a step's work is its last tool result: measured over
-     * 1038 steps, a step's final `tool/result` sits within 1 ms of its `step/end`, and
-     * the next step starts a median 9 ms later. So the latest tool result of the previous
-     * step is the tightest origin a browser-only plugin can reach — p50 9 ms and p99
-     * 486 ms, against p50 243 ms and p99 20.8 s for the old field.
-     *
-     * A settled tool node carries no turn/step, only `seq`, `time` and `callTime`
-     * (`kind: 'tool-result'`), so attribution runs on the seq window: the tool results
-     * belonging to step S-1 are sequenced between the assistant nodes of S-1 and S. Seq
-     * rather than timestamp, because a resumed log replays steps and times repeat.
-     *
-     * Three cases, in order: the last tool result of the previous step; that step's own
-     * completion when it ran no tools (it was the turn's final answer, so nothing follows
-     * it); the turn's own start for a turn's first step (a real log puts that 26 ms in).
+     * DSH 0.4's Chat snapshot publishes the conversation timeline beside the nodes:
+     * `timeline.turns.get(turn).steps[]` carries each loaded step's own `start` and `end`
+     * session events. `start.time` is therefore the exact `step/start` timestamp — no
+     * reconstruction from the previous step's completion or tool results is needed, and a
+     * later step never has to borrow the turn's start (which overstated TTFT by the whole
+     * earlier work of the turn). The turn's start remains only as the fallback for a step
+     * whose own boundary is not in the loaded window.
      */
-    function stepStartOf(partial, nodes, turnTimings) {
-      const turn = partial?.turn
-      const step = partial?.step
+    function stepStartOf(stepRef, timeline) {
+      const turn = stepRef?.turn
+      const step = stepRef?.step
       if (typeof turn !== 'number' || typeof step !== 'number') return null
-
-      const assistants = (nodes ?? []).filter(isAssistantNode)
-      const findStep = (target) =>
-        assistants.find((node) => node.turn === turn && node.step === target)
-
-      const previousNode = findStep(step - 1)
-      if (previousNode !== undefined) {
-        const previousSeq = numberOrNull(previousNode.seq)
-        const currentSeq = numberOrNull(findStep(step)?.seq) ?? Number.POSITIVE_INFINITY
-
-        let lastToolTime = null
-        if (previousSeq !== null) {
-          for (const node of nodes ?? []) {
-            if (node === null || typeof node !== 'object') continue
-            if (node.kind !== 'tool-result') continue
-            const seq = numberOrNull(node.seq)
-            if (seq === null || seq <= previousSeq || seq >= currentSeq) continue
-            const at = numberOrNull(node.time)
-            if (at !== null && (lastToolTime === null || at > lastToolTime)) lastToolTime = at
-          }
-        }
-        if (lastToolTime !== null) return lastToolTime
-
-        // No tools: that step ended the turn's work, so its own completion is the mark.
-        const completed = numberOrNull(previousNode.timing?.completedTime)
-        if (completed !== null) return completed
-      }
-
-      return numberOrNull(turnTimings?.get?.(turn)?.startTime)
+      return stepStartFromTimeline(timeline, turn, step) ?? turnStartFromTimeline(timeline, turn)
     }
 
     /**
@@ -3765,6 +3777,10 @@ function pillHint(live, base, t, now) {
     /** Stable empty index, so an absent Trajectory domain does not churn the memo. */
     const NO_FIRST_TOKENS = new Map()
 
+    /** Stable empties for a snapshot without the keyed Chat fields. */
+    const NO_CHAT_NODES = Object.freeze([])
+    const NO_CHAT_TIMELINE = Object.freeze({ turnOrder: [], turns: new Map() })
+
     /** The whole geek entry: trigger, live reading, and the upward glass drawer. */
     function GeekStatus(props) {
       const { useChat, useGeek, useRows, replaceRows, bindSession, t } = props
@@ -3951,7 +3967,19 @@ function pillHint(live, base, t, now) {
         if (last === null || typeof last !== 'object') return undefined
         return last.running !== false
       }, [sessionStats])
-      const chatNodes = useChat((snapshot) => snapshot.legacy.nodes)
+      /*
+       * DSH 0.4 replaced the `legacy` slice with a keyed node store and a timeline.
+       * `nodes.values()` returns the identity-stable array of all materialized Chat Nodes
+       * (visible and hidden); `timeline` carries every loaded turn and step boundary.
+       * Both selectors return stable references, so the framework's snapshot hook only
+       * re-renders this component when one of them actually changes. Snapshots from a
+       * composition or older host without these fields degrade to empty values rather
+       * than throwing during render.
+       */
+      const chatNodes = useChat((snapshot) =>
+        typeof snapshot?.nodes?.values === 'function' ? snapshot.nodes.values() : NO_CHAT_NODES,
+      )
+      const chatTimeline = useChat((snapshot) => snapshot?.timeline ?? NO_CHAT_TIMELINE)
       /*
        * The per-step model attribution, computed once and shared by the live reading and the
        * history so the two can never disagree about which model a step used.
@@ -3970,7 +3998,6 @@ function pillHint(live, base, t, now) {
         [trajectory],
       )
       const live = useLiveReading(
-        useChat,
         geek,
         trajectory,
         runningStatsStep,
@@ -3979,6 +4006,8 @@ function pillHint(live, base, t, now) {
         sessionStats,
         models,
         manualCompactions,
+        chatNodes,
+        chatTimeline,
       )
 
       const triggerRef = useRef(null)
@@ -4040,31 +4069,27 @@ function pillHint(live, base, t, now) {
         if (statsRows !== undefined) return undefined
         const assistants = []
         for (const node of chatNodes ?? []) {
-          if (!isAssistantNode(node)) continue
+          if (!isAssistantStepNode(node)) continue
+          // A running step belongs to the live row, not to the settled history.
+          if (node.data.status === 'running') continue
           assistants.push(node)
         }
         const dated = (node) => {
-          const key = `${node.turn}:${node.step}`
-          const fromTrajectory = firstTokens.get(key)
-          if (fromTrajectory === undefined) return readingOf(node)
-          const timing = node?.timing ?? {}
-          if (numberOrNull(timing.firstTokenTime) !== null) return readingOf(node)
-          return readingOf({ ...node, timing: { ...timing, firstTokenTime: fromTrajectory } })
+          const data = node.data
+          const key = `${data.turn}:${data.step}`
+          const start = stepStartFromTimeline(chatTimeline, data.turn, data.step)
+          return readingOfAssistantStep(data, start, firstTokens.get(key) ?? null)
         }
         /*
-         * Drop rows that carry no clock at all.
-         *
-         * The Chat snapshot keeps `timing` only for steps that streamed during this page's
-         * lifetime; a step replayed from a trimmed window can arrive with none. Such a row
-         * rendered a full line of dashes beside real ones, which reads as a broken request
-         * rather than as missing data. The statistics path is the primary source precisely
-         * because it does not have this gap.
+         * Newest first, ordered by the step's own start (matching the statistics rows).
+         * The keyed node store's insertion order is not a timeline order, so the rows are
+         * sorted explicitly rather than relying on `values()` ordering.
          */
         return assistants
-          .reverse()
           .map(dated)
           .filter((row) => numberOrNull(row.at) !== null)
-      }, [statsRows, chatNodes, firstTokens])
+          .sort((left, right) => (right.at ?? 0) - (left.at ?? 0))
+      }, [statsRows, chatNodes, chatTimeline, firstTokens])
 
       /*
        * The live row at the top of the drawer and the numbered rows below it must not report

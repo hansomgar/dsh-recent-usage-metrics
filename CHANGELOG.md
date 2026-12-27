@@ -1,3 +1,18 @@
+## 0.9.0
+
+- 兼容 DSH 0.4.0-rc.1：修复升级后状态栏不显示、插件看起来没启动。
+  根因是 0.4 从 Chat 快照移除了 `ChatSnapshot.legacy`，插件在渲染时读取
+  `snapshot.legacy.partial` 直接抛出 `TypeError`。实时读数、抽屉回退行与步骤起点改为
+  读取新的 keyed 快照：`snapshot.nodes.values()` 里的 `assistant-step` / `tool-call`
+  节点，以及 `snapshot.timeline` 里每步自己的 `start.time`。
+- `/compact` 的识别改读 Trajectory 的 `requests[]`。0.4 只把压缩事务放进 `requests`
+  （`purpose: 'compaction'`），`eventNodes` 里只有定稿的会话节点；旧代码在 `eventNodes`
+  里找 `kind: 'compaction'` 会静默得不到任何手动压缩。自动压缩仍由统计折叠提供，
+  `turn` 非空的那份请求会被忽略，不会重复。
+- 回退路径的历史行首字时间只取 Trajectory 节点重建的 `firstTokenTime`；Chat 的
+  `assistant-step` 载荷在 0.4 已不再携带计时字段，步骤起止来自 `timeline`，结束时刻
+  取 `finalNode.time`。
+
 ## 0.8.9
 
 - 压缩期间，状态栏和抽屉第 0 行的用时改为按真实时钟走。它们原先读组件那个 30 秒的

@@ -160,15 +160,18 @@ header 里只有 7 次是真正的模型切换。所以蓝色只在模型确实�
 
 ## 数字是怎么算出来的
 
-一切都在浏览器内、从 Conversation 层本就维护的 Chat 快照推导得出——
-插件没有新增任何 Host 服务、会话事件或投影。
+一切都在浏览器内完成——插件没有新增任何 Host 服务、会话事件或投影。常规路径直接读原生
+Statistics 视图的 `stats` 目标：每步的 `ttft`、`model`、`tps`、`output`、缓存与工具耗时
+都由会话日志折叠得出，抽屉与统计页因此天然一致。若某个组装没有该目标，插件回退到 DSH 0.4
+的 keyed Chat 快照（`nodes` / `timeline`）加 Trajectory 域自行计算：
 
-- **首字时间**——`timing.firstTokenTime − timing.stepStartTime`，即请求发出的时刻
-  与第一个可见增量到达的时刻。
-- **总用时**——`timing.completedTime − timing.stepStartTime`。
-- **实时速度**——输出 Token ÷ 解码时长（`completedTime − firstTokenTime`）。
-- **输出 Token**——上游自己的 `usage.outputTokens`，这是权威值。它读自
-  `assistant/message.data.usage`（已用真实会话日志核对：262 个已结算步骤全部携带它）。
+- **首字时间**——Trajectory 的 `timing.firstTokenTime − timing.stepStartTime`，即请求发出的
+  时刻与第一个可见增量到达的时刻。
+- **总用时**——回退路径用 `finalNode.time − timeline 的 step.start.time`；`finalNode.time`
+  是 `assistant/message` 的完成时刻。
+- **实时速度**——输出 Token ÷ 解码时长（`finalNode.time − firstTokenTime`）。
+- **输出 Token**——上游自己的 `usage.outputTokens`，这是权威值。它经 Statistics 折叠或
+  `assistant-step` 的 `usage` / `finalNode.usage` 读到（已用真实会话日志核对：262 个已结算步骤全部携带它）。
   `reasoningTokens` 已经包含在这个计数里，绝不再叠加。对于原样转发自身 usage 的适配器，
   也接受 OpenAI 风格的 `completionTokens` 拼写。
 - **折算速度**——输出 Token ÷ 总用时。
@@ -193,38 +196,34 @@ header 里只有 7 次是真正的模型切换。所以蓝色只在模型确实�
 
 ### 工具参数在流式过程中
 
-`legacy.partial.blocks` 在一个调用进行期间**不**携带参数文本。存储层的
+运行中的 `assistant-step` 的 `blocks` 在一个工具调用进行期间**不**携带参数文本。存储层的
 `tool-call-delta` 分支是原样复制 `argsRaw`，所以它一直是空字符串，直到 `block-end`
 一次性填入。因此只统计 `blocks` 会让实时读数在整个写入阶段冻结——
 而这一阶段占据了真实输出的绝大部分：在一份会话日志的 874 个已结算步骤里，
 工具参数占估算 token 的**中位数 93%**，且 98% 的步骤都带有它们。
 
 分片在调用期间确实存在。它们累积在调用自身的 `args.chunks` 视图上，
-对于仍处于 `preparing` 阶段的调用，`legacy.runningCalls` 会把它暴露出来，
+keyed 快照里每个 `tool-call` 节点通过 `data.root` 暴露调用块；对仍处于 `preparing`
+阶段的根调用（以及递归的 `subCalls`），插件用 `runningCallsOf` 从当前步骤的节点中取出它们，
 因此实时计数从那里读取，并按工具参数系数加权。这就是为什么写文件期间数字会持续攀升，
 而不是等到结束时才跳一下。
 
-流式行本质上是近似的——Chat 快照只把正在运行的步骤暴露为
-`legacy.partial`（turn、step、blocks），没有每步的起始时间。有两点让这个近似保持诚实：
+流式行本质上是近似的——DSH 0.4 的 Chat 快照把正在运行的步骤暴露为 `status: 'running'`
+的 `assistant-step` 节点（turn、step、blocks），其 `data` 本身不带计时字段。以下几点让
+这个近似保持诚实：
 
 - **步骤级的起点。** 结算后的数值是 `firstToken − stepStart`，所以实时值必须用同一个起点。
   若改用*轮次*起点，就会把该轮中更早的一切都算进首字时间里：在一份真实会话日志中，
   从轮次开始到后序步骤开始的间隔**中位数 174 秒**，最大达到 **2720 秒**。
   这就是为什么实时读数可能在推理时显示几十秒，而步骤一结算却只剩几秒。
-- **用工具结果，而不是 `completedTime`。** `timing.completedTime` 取自 `assistant/message`
-  事件，落在该步**工具执行之前**。把它当下一步的起点，就会把整个工具执行时间算进去：
-  实测该间隔中位数 243 毫秒，最大 **120 秒**——这正是「生成中显示 6 秒、结算后变成 2 秒」
-  的成因。而一步的最后一个 `tool/result` 距它自己的 `step/end` 不超过 1 毫秒，
-  距下一步 `step/start` 中位数只有 9 毫秒，是目前浏览器侧能拿到的最紧起点。
-  归属用 **seq 区间**而不是时间戳：续写的日志会重放步骤，时间戳会重复。
-  实测 1113 个步骤，起点误差从 p50 100 ms / p99 20.8 s 降到 **p50 9 ms / p99 486 ms**，
-  超过一秒的步骤从 114 个降到 **1 个**。
-  该步没有调用工具时，退回它自己的 `completedTime`（此时它就是这一轮的最终回答，
-  后面不再有工具）；一轮的第一步退回轮次起点（实测晚 26 ms）。
-- **首个增量，而不是首段可见文本。** 结算后的 `firstTokenTime` 也把推理与工具调用增量计入，
-  而 `legacy.partial` 只在步骤有了可见内容后才出现——所以新的 partial key 出现的瞬间
-  *就是*首字时刻。
-- **从 `step/start` 就开始计时。** Chat 的 `legacy.partial` 要等第一个可见块，
+- **直接读 `timeline` 的步骤起点。** DSH 0.4 的 `ChatSnapshot.timeline` 给每个已加载步骤
+  保留了完整的 `start` / `end` 会话事件边界：`turn.steps[].start?.time` 就是 `step/start`
+  的精确时间戳，步骤仍在运行时也可用。旧版只能拿轮次起点再从前一步的工具结果反推，现在
+  不再需要；只有步骤边界不在已加载窗口内时，才退回轮次起点。
+- **首个增量，而不是首段可见文本。** 结算后的 `firstTokenTime` 也把推理与工具调用增量计入。
+  轨迹域的精确标记尚未到达时，运行中的 `assistant-step` 首次出现可见块的那一刻就是本地
+  观测到的首字时刻。
+- **从 `step/start` 就开始计时。** 运行中的 `assistant-step` 要等第一个可见块，
   实测距步骤开始**中位数 1.9 秒**（p90 2.9 秒）——而这段时间正是首字的主体。
   所以只看 Chat 的话，数字会「一出现就是终值」，看不到增长。
   轨迹域在 `step/start` 那一刻就建立了该步的 assistant 记录，其 `requests[]` 里
@@ -237,9 +236,10 @@ header 里只有 7 次是真正的模型切换。所以蓝色只在模型确实�
 
 从已有会话给抽屉回填数据时，首字列曾经是空的，尽管轨迹面板对同样的步骤能显示出数值。
 原因是数据流事实，而不是计算缺失：`timing.firstTokenTime` 是*流式累积*状态。
-Chat 存储从实时 token 增量中累积它，而会话日志不存 live chunk——
+旧版 Chat 存储从实时 token 增量中累积它，而会话日志不存 live chunk——
 一份真实日志里有 787 个已结算消息，`assistant/live-chunk` 事件是**零**个。
-因此从该日志回放的步骤没有这个字段。
+因此仅凭 Chat 的数据回放步骤时没有这个字段；DSH 0.4 更是把计时从 Chat 的
+`assistant-step` 载荷里完全移除。
 
 但这个值仍可恢复。每条已结算消息都携带 `data.stream`，即完整的 chunk 时间线，
 每个分片都有自己的时间戳；轨迹域正是从这里重建该时刻
@@ -247,12 +247,14 @@ Chat 存储从实时 token 增量中累积它，而会话日志不存 live chunk
 对每个打包的 run 用 `time0 + dt` 做前缀和。这就是为什么它的面板能给 Chat 快照
 无法定时的历史标上时间。
 
-插件从轨迹快照读取这些时间——槽位条目通过标准 `useTrajectory` hook 访问它——
-并据此给自己的行定时。有两点后果值得知道：
+插件从轨迹快照的 `eventNodes`（assistant 节点的 `timing.firstTokenTime`）建立
+`turn:step → firstTokenTime` 索引——槽位条目通过标准 `useTrajectory` hook 访问它——
+回退路径据此给自己的行定时。有两点后果值得知道：
 
 - 轨迹域是另一个插件的投影，所以它的时间可能在插件完成回填*之后*才到达。
-  那些已存为无时间的行会在此时就地修复（`backfill`），而不是整个会话都停在 `--`。
-- 曾经流式实时记录下来的值绝不会被覆盖：修复只触碰首字时间仍然缺失的行。
+  回退行每次渲染都从 Chat 与 Trajectory 快照重新推导，所以新时间一到就会自动补上，
+  不需要本地累积或改写旧行。
+- 常规路径（存在 `stats` 目标）直接使用 Statistics 折叠已经算好的 `ttft`，不依赖这个索引。
 
 如果某个组装里没有轨迹域，`useTrajectory` 就是缺席的，插件不建立索引，
 无时间的行继续显示 `--`——即之前的行为，且不报错。

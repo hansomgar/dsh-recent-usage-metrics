@@ -182,15 +182,21 @@ The hints are a real overlay rather than `title`: `title` can only show plain te
 
 ## How the numbers are measured
 
-Everything is derived in the browser from the Chat snapshot the Conversation layer
-already maintains — the plugin adds no Host service, session event, or projection.
+Everything is derived in the browser — the plugin adds no Host service, session event, or
+projection. The normal path reads the shipped Statistics view's `stats` target directly:
+each step's `ttft`, `model`, `tps`, `output`, cache and tool timings come from the session-log
+fold, so the drawer agrees with the Statistics view by construction. A composition without
+that target falls back to DSH 0.4's keyed Chat snapshot (`nodes` / `timeline`) plus the
+Trajectory domain:
 
-- **Time to first token** — `timing.firstTokenTime − timing.stepStartTime`, the recorded
-  moment the request was issued and the moment the first visible delta arrived.
-- **Total time** — `timing.completedTime − timing.stepStartTime`.
-- **Live speed** — output tokens ÷ decode time (`completedTime − firstTokenTime`).
+- **Time to first token** — Trajectory's `timing.firstTokenTime − timing.stepStartTime`, the
+  recorded moment the request was issued and the moment the first visible delta arrived.
+- **Total time** — the fallback uses `finalNode.time − step.start.time` from `timeline`;
+  `finalNode.time` is the `assistant/message` completion moment.
+- **Live speed** — output tokens ÷ decode time (`finalNode.time − firstTokenTime`).
 - **Output tokens** — the provider's own `usage.outputTokens`, which is the authority.
-  It is read from `assistant/message.data.usage` (verified against a real session log:
+  It is read through the Statistics fold or the `assistant-step` payload's `usage` /
+  `finalNode.usage` (verified against a real session log:
   262 of 262 settled steps carried it). `reasoningTokens` is already included in that
   count and is never added on top. OpenAI-shaped `completionTokens` spellings are also
   accepted for adapters that forward their usage verbatim.
@@ -220,7 +226,7 @@ poorly identified in this sample and a fitted value would be noise.
 
 ### Tool arguments while they stream
 
-`legacy.partial.blocks` does **not** carry argument text during a call. The store's
+The running `assistant-step`'s `blocks` do **not** carry argument text during a tool call. The store's
 `tool-call-delta` branch copies `argsRaw` unchanged, so it stays an empty string until
 `block-end` fills it in one go. Counting only `blocks` therefore froze the live figure for
 the whole write phase — and that phase dominates real output: across 874 settled steps of
@@ -228,52 +234,51 @@ a session log, tool arguments were a median **93%** of the estimated tokens, and
 steps had them.
 
 The fragments do exist during the call. They accumulate on the call's own `args.chunks`
-view, which `legacy.runningCalls` exposes for a call still in its `preparing` phase, so the
-live count reads them there and weights them at the tool coefficient. This is what makes
+view. In the keyed snapshot every `tool-call` node exposes its call block as `data.root`;
+`runningCallsOf` collects the root calls still in `phase: 'preparing'` (and any recursive
+`subCalls`) from the current step's nodes, so the live count reads the fragments there and
+weights them at the tool coefficient. This is what makes
 the number climb while a file is being written instead of jumping when it finishes.
 
-The streaming row is approximate by nature — the Chat snapshot exposes the running step
-only as `legacy.partial` (turn, step, blocks), with no per-step start time. Two things keep
-that approximation honest:
+The streaming row is approximate by nature — DSH 0.4's Chat snapshot exposes the running
+step as an `assistant-step` node with `status: 'running'` (turn, step, blocks), and that
+payload itself carries no timing fields. These points keep the approximation honest:
 
 - **A step-level origin.** The settled figure is `firstToken − stepStart`, so the live one
   must use the same origin. Subtracting the *turn* start instead overstates TTFT by
   everything earlier in the turn: in a real session log the gap from turn start to a later
   step's start has a **174 s median** and reaches **2720 s**. That is why a live reading
   could show tens of seconds while reasoning yet a few seconds once the step settled.
-- **A tool result, not `completedTime`.** `timing.completedTime` is the `assistant/message`
-  time, which lands *before* the step's tools run. Using it as the next step's origin counts
-  the whole tool execution into that step's TTFT — measured, that gap has a 243 ms median but
-  reaches **120 s**, which is exactly the "six seconds while streaming, two once it settles"
-  symptom. A step's last `tool/result` sits within 1 ms of its own `step/end` and a median
-  9 ms before the next `step/start`, making it the tightest origin a browser-only plugin can
-  reach. Attribution runs on the **seq window**, not timestamps: a resumed log replays steps
-  and times repeat. Over 1113 steps the origin error fell from p50 100 ms / p99 20.8 s to
-  **p50 9 ms / p99 486 ms**, and steps off by more than a second from 114 to **1**. A step
-  that ran no tools falls back to its own `completedTime` (it was the turn's final answer, so
-  nothing follows it), and a turn's first step to the turn's start (26 ms earlier).
+- **Read the step origin straight from `timeline`.** DSH 0.4's `ChatSnapshot.timeline`
+  retains the full `start` / `end` session-event boundaries for every loaded step:
+  `turn.steps[].start?.time` is the exact `step/start` timestamp, available even while the
+  step is running. The old slice had only turn-level timing and reconstructed the origin
+  from the previous step's tool results; that is no longer needed. Only when the step
+  boundary is outside the loaded window does the origin fall back to the turn start.
 - **First delta, not first visible text.** The settled `firstTokenTime` counts reasoning and
-  tool-call deltas too, and `legacy.partial` only appears once the step has visible content —
-  so the moment a new partial key appears *is* the first-token moment.
-- **Counting from `step/start`, not from the first visible block.** Chat's `legacy.partial`
-  waits for a visible block — a **1.9 s median** (p90 2.9 s) after the step begins, which is
-  most of what a first-token latency measures. Reading only Chat therefore made the figure
-  appear at its final value with no visible growth. The Trajectory domain instead opens its
-  assistant record on `step/start` itself, and that record reaches the snapshot's `requests[]`
-  with `status: "running"` and an exact `startedAt` — `step/start` is a location boundary, so
-  the conversation assembler raises the publication priority from the definition's declared
-  `none` to `immediate`. The plugin uses that to know the step is live and where it started,
-  so the figure climbs as `now − startedAt` and then locks to `firstTokenTime − startedAt`,
-  the same subtraction the settled row performs.
+  tool-call deltas too. When the Trajectory domain's exact mark has not arrived yet, the
+  moment a running `assistant-step` first appears with visible blocks is the locally
+  observed first-token moment.
+- **Counting from `step/start`, not from the first visible block.** A running
+  `assistant-step` waits for a visible block — a **1.9 s median** (p90 2.9 s) after the step
+  begins, which is most of what a first-token latency measures. Reading only Chat therefore
+  made the figure appear at its final value with no visible growth. The Trajectory domain
+  instead opens its assistant record on `step/start` itself, and that record reaches the
+  snapshot's `requests[]` with `status: "running"` and an exact `startedAt` — `step/start`
+  is a location boundary, so the conversation assembler raises the publication priority
+  from the definition's declared `none` to `immediate`. The plugin uses that to know the
+  step is live and where it started, so the figure climbs as `now − startedAt` and then
+  locks to `firstTokenTime − startedAt`, the same subtraction the settled row performs.
 
 ## First-token time for replayed history
 
 Seeding the drawer from an existing conversation used to leave the first-token column
 empty, even though the Trajectory panel showed a value for the same steps. The reason is
 a data-flow fact, not a missing calculation: `timing.firstTokenTime` is *streamed* state.
-The Chat store accumulates it from live token deltas, and the session log stores no live
-chunks — a real log held 787 settled messages and **zero** `assistant/live-chunk` events.
-A step replayed from that log therefore has no such field.
+The old Chat store accumulated it from live token deltas, and the session log stores no
+live chunks — a real log held 787 settled messages and **zero** `assistant/live-chunk`
+events. A step replayed from Chat alone therefore had no such field; DSH 0.4 removed
+timing from the `assistant-step` payload altogether.
 
 The value is still recoverable. Every settled message carries `data.stream`, the whole
 chunk timeline with per-fragment timestamps, and the Trajectory domain rebuilds the mark
@@ -281,15 +286,17 @@ from it (`firstTokenTime ?? assistantStreamFirstTokenTime(event.data.stream)`), 
 `time0 + dt` across each packed run. That is why its panel can date history that the Chat
 snapshot cannot.
 
-The plugin reads those times from the Trajectory snapshot, which a slot entry reaches
-through the standard `useTrajectory` hook, and dates its rows with them. Two consequences
-worth knowing:
+The plugin builds a `turn:step → firstTokenTime` index from the Trajectory snapshot's
+`eventNodes` (each assistant node's `timing.firstTokenTime`), which a slot entry reaches
+through the standard `useTrajectory` hook, and the fallback path dates its rows with it.
+Two consequences worth knowing:
 
 - The Trajectory domain is another plugin's projection, so its times can arrive *after*
-  the plugin seeded. Rows that were stored undated are repaired in place when that happens
-  (`backfill`), instead of staying at `--` for the rest of the session.
-- A value that streamed live is never overwritten: the repair only touches rows whose
-  first-token time is still absent.
+  the plugin first rendered. Fallback rows are re-derived from the Chat and Trajectory
+  snapshots on every render, so the new time fills in automatically — there is no local
+  accumulation or in-place rewrite.
+- The normal path (when the `stats` target exists) uses the `ttft` the Statistics fold
+  already computed and does not depend on this index.
 
 If a composition has no Trajectory domain, `useTrajectory` is simply absent, no index is
 built, and undated rows keep showing `--` — the previous behaviour, with no error.
