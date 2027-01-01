@@ -322,22 +322,42 @@ npm install dsh-recent-usage-metrics
 It can also be added to the profile's `package.json` dependencies and installed from there.
 
 **Development mode**: point the profile dependency at this directory with `link:`, so editing
-`client/client.js` and reloading the page picks up the change. Host-side code never needs a
-restart because there is none.
+`client/client.js` and reloading the page picks up the change. DSH hot-reloads the plugin for
+changes to host-side `lib/index.js`.
 
 ## Release
 
 Pushing a `v*` tag publishes automatically through GitHub Actions: it publishes to npm
 (OIDC trusted publishing — **no npm token is involved**) and then creates the GitHub Release.
 
+### Version rule
+
+Versions have three segments, `major.minor.patch`, and **every segment is one single decimal
+digit `0`–`9`**. Increment the rightmost segment; when it is already 9 it wraps to 0 and carries
+one position left:
+
+- `1.0.0` → `1.0.1` … → `1.0.9` → `1.1.0`
+- `1.9.9` → `2.0.0`
+- `9.9.9` is the final version under this rule; carrying again would need a two-digit major,
+  so the bump helper refuses it.
+
+Do not use `npm version patch`: it turns `1.0.9` into `1.0.10`. Write the new version's section
+in `CHANGELOG.md`, bump with the repository helper, then commit, tag and push:
+
 ```powershell
-npm version patch          # bump the version and create the tag
-git push --follow-tags     # push, and the release publishes itself
+node scripts/bump-version.mjs   # updates package.json and the client's VERSION together
+# tag with the new version printed by the helper, for example v1.0.1
+git add -A
+git commit -m "..."
+git tag -a v1.0.1 -m "..."
+git push origin main
+git push origin v1.0.1
 ```
 
 The workflow first checks that the tag matches the `package.json` version and fails on a
-mismatch, so a wrong version cannot slip out. Published tarballs carry a provenance statement,
-visible on the package page.
+mismatch. It then rejects any version whose three segments are not single digits, so a wrong
+version cannot slip out. Published tarballs carry a provenance statement, visible on the
+package page.
 
 The release notes are that version's section of `CHANGELOG.md`, so there is no second copy to
 keep in sync. A missing or empty section fails the build instead of publishing a release with
@@ -348,25 +368,34 @@ no notes; re-running updates the existing entry.
 | Path | Purpose |
 | --- | --- |
 | `client/client.js` | The whole feature: settings row, status reading, drawer |
-| `lib/index.js` | Empty Host half — makes the package a Loader entry so `./client` is published |
+| `lib/index.js` | Host half: Loader entry that publishes `./client` and enables the Statistics page when needed |
 | `cordis.patch.yml` | The one inserted Loader row |
 | `locale/en.json`, `locale/zh.json` | Plugin Manager title and description |
 | `icon.svg` | Plugin icon |
 | `CHANGELOG.md` | What changed in each version; also the source of the release notes |
 | `.github/workflows/publish.yml` | Publishes to npm and creates the GitHub Release when a tag is pushed |
+| `scripts/bump-version.mjs` | Bumps `package.json` and the `client.js` version using single-digit carry |
 | `scripts/release-notes.mjs` | Extracts that version's release notes from `CHANGELOG.md` |
+| `test/stats-autostart.cjs` | Host half: the Statistics-page enablement cases |
 | `test/lifecycle.cjs` | Runs the real client against a DOM/hook shim: metrics, ten-row cap, insertion order, click/open, disposal |
 | `test/repro-coldstart.cjs` | Regression: a cold page must paint Chinese and stay switchable both ways |
 | `test/repro-hmr.cjs` | Regression: a reload must not collide with the live dictionary claim |
 | `test/repro-log.cjs` | Verifies against a real session log (see below); skips itself when none exists |
 | `test/release-notes.cjs` | Checks the release-note extraction rules and the workflow wiring |
+| `test/versioning.cjs` | Checks single-digit carry, both mirrored version fields and the workflow's version guard |
 
 ```powershell
+node test/stats-autostart.cjs
 node test/lifecycle.cjs
 node test/repro-coldstart.cjs
 node test/repro-hmr.cjs
+node test/release-notes.cjs
+node test/versioning.cjs
 $env:ELECTRON_RUN_AS_NODE='1'; & "C:\Cinstall\ProgramTools\DSH\DeepSeek Harness.exe" test\repro-log.cjs
 ```
+
+Each test file runs on its own and prints `PASS` / `FAIL` per check; the real-log check skips
+itself when no session log is present.
 
 ## Verifying against a real session log
 

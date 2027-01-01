@@ -278,19 +278,37 @@ npm install dsh-recent-usage-metrics
 也可以把它加进 profile 的 `package.json` 依赖，再由插件管理器安装。
 
 **开发模式**：把 profile 里的依赖改成 `link:` 指向本目录，这样改完 `client/client.js`
-刷新页面即可生效。宿主侧代码永远不需要重启，因为它本身就存在。
+刷新页面即可生效；宿主侧 `lib/index.js` 的改动由 DSH 热重载插件。
 
 ## 发布
 
 推 `v*` 标签即由 GitHub Actions 自动发布：先发 npm（OIDC trusted publishing，
 **不需要任何 npm token**），再创建 GitHub Release。
 
+### 版本号规则
+
+版本号固定为三段 `主.次.修`，**每一位只能是 `0`–`9` 的单个数字**。升级从最右段开始递增，
+满 9 再加一就归零并向左进一位：
+
+- `1.0.0` → `1.0.1` … → `1.0.9` → `1.1.0`
+- `1.9.9` → `2.0.0`
+- `9.9.9` 是这套规则下的最后一个版本；继续进位需要两位的主版本号，因此会被拒绝。
+
+不要使用 `npm version patch`：它会把 `1.0.9` 变成 `1.0.10`。先写好 `CHANGELOG.md` 中新版本
+的段落，再用仓库脚本升级版本号，然后提交、打标签并推送：
+
 ```powershell
-npm version patch          # 改版本号并打 tag
-git push --follow-tags     # 推送后自动发布
+node scripts/bump-version.mjs   # 同时更新 package.json 与 client/client.js 的 VERSION
+# 按 scripts/bump-version.mjs 输出的新版本号打标签，例如 v1.0.1
+git add -A
+git commit -m "..."
+git tag -a v1.0.1 -m "..."
+git push origin main
+git push origin v1.0.1
 ```
 
-工作流会先校验标签与 `package.json` 的版本一致，不一致直接失败，避免发错版本。
+工作流会先校验标签与 `package.json` 的版本一致，再检查三段是否都是单个数字；任何一位
+写成两位数都会直接失败，避免发错版本。
 发布产物带 provenance 签名，npm 上可在包页面看到来源证明。
 
 Release 备注直接取自 `CHANGELOG.md` 中该版本的段落，不维护第二份说明；条目缺失或为空
@@ -301,27 +319,33 @@ Release 备注直接取自 `CHANGELOG.md` 中该版本的段落，不维护第�
 | 路径 | 作用 |
 | --- | --- |
 | `client/client.js` | 全部功能：设置行、状态读数、抽屉 |
-| `lib/index.js` | 空的 Host 半——让包成为一个 Loader 条目，从而发布 `./client` |
+| `lib/index.js` | Host 半：让包成为 Loader 条目并发布 `./client`，启动时按需开启统计页面 |
 | `cordis.patch.yml` | 唯一插入的那一行 Loader 条目 |
 | `locale/en.json`、`locale/zh.json` | 插件管理器里显示的标题与说明 |
 | `icon.svg` | 插件图标 |
 | `CHANGELOG.md` | 各版本改动，同时充当 Release 备注的来源 |
 | `.github/workflows/publish.yml` | 推标签时自动发 npm 并创建 GitHub Release |
+| `scripts/bump-version.mjs` | 按单数字进位规则升级 `package.json` 与 `client.js` 的版本号 |
 | `scripts/release-notes.mjs` | 从 `CHANGELOG.md` 抽出该版本的 Release 备注 |
+| `test/stats-autostart.cjs` | 宿主侧：检查并开启统计页面的各种情况 |
 | `test/lifecycle.cjs` | 在 DOM/hook shim 上跑真实的客户端：指标、十行上限、插入顺序、点击开合、清理 |
 | `test/repro-coldstart.cjs` | 回归：冷页面必须首屏中文，且双向可切换 |
 | `test/repro-hmr.cjs` | 回归：重载不得与存活的字典占用冲突 |
 | `test/repro-log.cjs` | 用本机真实会话日志复核（见下节），无日志时自动跳过 |
 | `test/release-notes.cjs` | 校验 Release 备注的抽取规则与工作流接线 |
+| `test/versioning.cjs` | 校验单数字进位规则、两处版本号同步与发布工作流的版本检查 |
 
 ```powershell
+node test/stats-autostart.cjs
 node test/lifecycle.cjs
 node test/repro-coldstart.cjs
 node test/repro-hmr.cjs
+node test/release-notes.cjs
+node test/versioning.cjs
 $env:ELECTRON_RUN_AS_NODE='1'; & "C:\Cinstall\ProgramTools\DSH\DeepSeek Harness.exe" test\repro-log.cjs
 ```
 
-四套共 227 项检查。
+每个测试文件可单独运行并逐项输出 `PASS` / `FAIL`；真实日志校验在没有日志时自动跳过。
 
 ## 用真实会话日志复核
 

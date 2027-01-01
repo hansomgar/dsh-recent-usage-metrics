@@ -55,6 +55,17 @@ jobs:
           fi
           echo "tag and version agree: $PKG"
 
+      - name: Refuse multi-digit version segments
+        # Version segments are single decimal digits with carry: 1.0.9 -> 1.1.0, never 1.0.10.
+        # `scripts/bump-version.mjs` follows this rule; this guard catches a manual bump that did not.
+        run: |
+          PKG="$(node -e "process.stdout.write(require('./package.json').version)")"
+          if ! printf '%s' "$PKG" | grep -Eq '^[0-9]\.[0-9]\.[0-9]$'; then
+            echo "::error::version $PKG must have three single-digit segments (0-9); carry left instead of writing 10"
+            exit 1
+          fi
+          echo "single-digit version segments: $PKG"
+
       - name: Publish
         run: npm publish --provenance --access public
 

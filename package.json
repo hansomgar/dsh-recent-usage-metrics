@@ -1,6 +1,6 @@
 {
   "name": "dsh-recent-usage-metrics",
-  "version": "0.10.0",
+  "version": "1.0.0",
   "description": "Geek level for the Performance & usage setting: a live reading of the newest request plus a drawer listing the last ten, using the shipped Statistics view data. Automatically checks and enables the DSH Statistics page (Developer tools bundle) when it is not already enabled",
   "repository": {
     "type": "git",
