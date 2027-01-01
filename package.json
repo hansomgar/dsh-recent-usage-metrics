@@ -1,7 +1,7 @@
 {
   "name": "dsh-recent-usage-metrics",
-  "version": "0.9.0",
-  "description": "Geek level for the Performance & usage setting: a live reading of the newest request (first-token latency, speed, tokens, total, amortised) plus a drawer listing the last ten, all derived from the shipped Statistics view data",
+  "version": "0.10.0",
+  "description": "Geek level for the Performance & usage setting: a live reading of the newest request plus a drawer listing the last ten, using the shipped Statistics view data. Automatically checks and enables the DSH Statistics page (Developer tools bundle) when it is not already enabled",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hansomgar/dsh-recent-usage-metrics.git"

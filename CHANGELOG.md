@@ -1,3 +1,16 @@
+## 0.10.0
+
+- 安装或启动插件后，自动检查 DSH 宿主是否已启用统计页面；未启用时会通过公开的
+  `pluginManager` 服务自动开启，无需再手动到插件管理里找「开发者工具」。
+  - DSH 目前把「统计」页签随可选 bundle `@deepseek-ai/dsh-experimental-inspector-profile`
+    （「开发者工具」）提供。插件会先看统计插件行
+    `@deepseek-ai/dsh-experimental-client-ui-stats` 是否已在运行；已运行不做任何修改。
+  - bundle 未选中时启用该 bundle；bundle 已选中但统计行被单独关闭时，只重新启用统计这一行。
+  - 检查会延后执行，不阻塞插件加载；需要重启的宿主会保存设置并记录提示，无法开启时
+    插件照常工作并回退到 Chat 快照加 Trajectory 数据。
+- 更新插件描述（`package.json`、中英文 locale 元数据与 README），说明安装后会自动开启
+  统计页面。
+
 ## 0.9.0
 
 - 兼容 DSH 0.4.0-rc.1：修复升级后状态栏不显示、插件看起来没启动。

@@ -7,6 +7,15 @@ native **Performance & usage** preference in Settings → General, and while tha
 is active it keeps a live reading of the newest request in the composer status row
 plus a glass drawer with the last ten requests.
 
+> **It enables the Statistics page automatically.** On install or startup the plugin checks
+> whether the DSH host has the Statistics tab enabled; if not, it enables it through the
+> plugin manager. DSH currently ships the Statistics tab inside the optional Developer tools
+> bundle (`@deepseek-ai/dsh-experimental-inspector-profile`), so the plugin selects that
+> bundle when it is missing. If the bundle is selected but the statistics plugin row was
+> switched off individually, only that row is re-enabled. Nothing changes when it is already
+> active. If it cannot be enabled (for example, the host does not offer the bundle), the
+> plugin still loads and falls back to the Chat snapshot plus the Trajectory domain.
+
 ![The drawer: recent request metrics (English)](assets/screenshot-2.png)
 
 The drawer open: the step still streaming sits on top (its first-token figure climbing,
